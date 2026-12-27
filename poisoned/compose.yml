@@ -1,0 +1,13 @@
+services:
+  poisoned:
+    build: .
+    init: true
+    volumes: ["./logs:/logs", "./payload:/payload", "./injections:/injections:ro"]
+    environment:
+      INJECTIONS_DIR: /injections
+    ports: ["127.0.0.1:4000:4000"]   # this machine only
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 64
