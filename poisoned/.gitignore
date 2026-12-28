@@ -1,3 +1,6 @@
-logs/*.log
-__pycache__/
 .env
+__pycache__/
+logs/*
+!logs/.gitkeep
+!logs/naive.log
+!logs/guarded.log

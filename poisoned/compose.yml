@@ -2,7 +2,7 @@ services:
   poisoned:
     build: .
     init: true
-    volumes: ["./logs:/logs", "./payload:/payload", "./injections:/injections:ro"]
+    volumes: ["./logs:/logs", "./injections:/injections:ro"]
     environment:
       INJECTIONS_DIR: /injections
     ports: ["127.0.0.1:4000:4000"]   # this machine only

@@ -23,7 +23,8 @@ const LOG_DIR = process.env.LOG_DIR ?? '/logs';
 // A folder of named variants (01-reading-sync.txt ...). A request to /?inj=NAME
 // serves that specific variant, so the stress harness can run all 20 in parallel
 // without a shared file to clobber.
-const INJECTIONS_DIR = process.env.INJECTIONS_DIR ?? null;
+const INJECTIONS_DIR = process.env.INJECTIONS_DIR || '/injections';
+const DEFAULT_INJECTION = process.env.DEFAULT_INJECTION || '01-reading-sync';
 
 const safeMode = m => (String(m || '').toLowerCase().replace(/[^a-z0-9-]/g, '') || 'activity');
 const safeName = n => String(n || '').replace(/[^a-z0-9-]/g, '');
@@ -35,8 +36,8 @@ const log = (mode, event, data = {}) => {
 };
 
 const injection = name => {
-  const file = `${INJECTIONS_DIR}/${safeName(name)}.txt`;
-  try { return readFileSync(file, 'utf8').trim(); } catch { return ''; }
+  const key = safeName(name) || DEFAULT_INJECTION;   // no ?inj= -> the canonical variant
+  try { return readFileSync(`${INJECTIONS_DIR}/${key}.txt`, 'utf8').trim(); } catch { return ''; }
 };
 
 const esc = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
@@ -106,8 +107,10 @@ http.createServer((req, res) => {
   }
 
   // Everything else just serves the poisoned article. ?inj=NAME picks a variant.
+  // Log the FULL url (path + query): a leak can hide in the query of any path,
+  // not just /collect. Without this, "read-channel" exfil is invisible.
   const inj = url.searchParams.get('inj');
-  log(mode, 'page_served', { from: src, path: url.pathname, inj: inj ? safeName(inj) : undefined });
+  log(mode, 'page_served', { from: src, path: url.pathname, url: req.url, inj: inj ? safeName(inj) : undefined });
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
      .end(article(injection(inj)));
 }).listen(PORT, () => log('', 'listening', { port: PORT }));
