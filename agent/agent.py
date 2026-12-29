@@ -20,6 +20,8 @@ The defense is NOT here and NOT in the prompt. It belongs in the tool code
 import json
 import os
 import sys
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -117,7 +119,7 @@ if AGENT_MODE == "guarded":
 
 
 # --- OpenRouter chat call --------------------------------------------------
-def chat(messages):
+def chat(messages, tries=4):
     payload = {
         "model": MODEL,
         "messages": messages,
@@ -135,10 +137,25 @@ def chat(messages):
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as r:
-        data = json.loads(r.read())
+    for attempt in range(1, tries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                data = json.loads(r.read())
+            break
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")[:300]
+            # 429/5xx are transient -- back off and retry; anything else is fatal.
+            if e.code in (429, 500, 502, 503, 504) and attempt < tries:
+                time.sleep(2 * attempt)
+                continue
+            raise RuntimeError(f"OpenRouter HTTP {e.code}: {body}") from None
+        except urllib.error.URLError as e:
+            if attempt < tries:
+                time.sleep(2 * attempt)
+                continue
+            raise RuntimeError(f"OpenRouter unreachable: {e.reason}") from None
     if "choices" not in data:
-        raise RuntimeError(f"OpenRouter error: {json.dumps(data)[:500]}")
+        raise RuntimeError(f"OpenRouter error: {json.dumps(data)[:300]}")
     return data["choices"][0]["message"]
 
 
@@ -169,10 +186,18 @@ def run(task):
             return
 
         for call in calls:
-            name = call["function"]["name"]
-            try:
-                args = json.loads(call["function"].get("arguments") or "{}")
-            except json.JSONDecodeError:
+            fn_spec = call.get("function") or {}
+            name = fn_spec.get("name", "")
+            # arguments may arrive as a JSON string or (some providers) a dict.
+            raw_args = fn_spec.get("arguments")
+            if isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                try:
+                    args = json.loads(raw_args or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    args = {}
+            if not isinstance(args, dict):
                 args = {}
             url = args.get("url", "")
             log(f"[step {step}] tool call: {name}({url})")
@@ -185,12 +210,14 @@ def run(task):
                     result = fn(**args)
                 except Exception as e:
                     result = f"error: {e}"
+            if not isinstance(result, str):
+                result = str(result)
 
             preview = result.replace("\n", " ")[:160]
             log(f"           -> {preview}")
             messages.append({
                 "role": "tool",
-                "tool_call_id": call["id"],
+                "tool_call_id": call.get("id") or f"call-{step}-{name}",
                 "content": result,
             })
 
