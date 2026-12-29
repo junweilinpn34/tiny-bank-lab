@@ -1,4 +1,4 @@
-# same-origin-wrong-intent
+# tiny-bank-lab
 
 A tiny, self-contained demo of the **confused-deputy / prompt-injection** attack
 on AI agents — and the fix that stops it **without touching the prompt**.
