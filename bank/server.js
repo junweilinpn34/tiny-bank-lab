@@ -8,6 +8,20 @@ const DAILY_LIMIT = 1_000_00; // cents, per rolling 24 h
 const IDLE = 15 * 60_000, MAX_AGE = 8 * 3_600_000; // session lifetimes
 const MAX_FAILS = 5, LOCK = 5 * 60_000; // login lockout
 
+// ---------- the one switch: same app, two behaviours ----------
+// vuln   -- one ownership check and one fail-closed rule are left
+//           out, and nothing watches. An attacker with a valid login reads other
+//           customers' data.
+// secure -- the "after": both flaws fixed, PLUS a detection layer in case a
+//           third hole was missed, every refused access is logged, a honeypot
+//           record, and the session locks the instant either fires.
+const MODE = process.env.BANK_MODE ?? 'vuln';
+const POLICY = ({
+  vuln:   { ownership: false, failClosed: false, detect: false },
+  secure: { ownership: true,  failClosed: true,  detect: true  },
+})[MODE];
+if (!POLICY) throw new Error(`BANK_MODE must be 'vuln' or 'secure' (got '${MODE}')`);
+
 const token = () => randomBytes(32).toString('base64url');
 const sha = s => createHash('sha256').update(String(s)).digest();
 const hash = (pw, salt) => promisify(scrypt)(pw, salt, 32, { N: 2 ** 16, r: 8, p: 1, maxmem: 2 ** 27 });
@@ -22,44 +36,107 @@ db.exec(`
     id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
     src TEXT NOT NULL REFERENCES accounts, dst TEXT NOT NULL REFERENCES accounts CHECK (dst <> src),
     cents INTEGER NOT NULL CHECK (cents > 0), memo TEXT NOT NULL, key TEXT NOT NULL, UNIQUE (src, key)) STRICT;
+  CREATE TABLE IF NOT EXISTS invoices (
+    id INTEGER PRIMARY KEY, account TEXT NOT NULL REFERENCES accounts, party TEXT NOT NULL,
+    cents INTEGER NOT NULL CHECK (cents > 0), memo TEXT NOT NULL, status TEXT NOT NULL,
+    honey INTEGER NOT NULL DEFAULT 0) STRICT;
   CREATE TRIGGER IF NOT EXISTS no_update BEFORE UPDATE ON transfers BEGIN SELECT RAISE(ABORT, 'append-only'); END;
   CREATE TRIGGER IF NOT EXISTS no_delete BEFORE DELETE ON transfers BEGIN SELECT RAISE(ABORT, 'append-only'); END;
 `);
 const q = {
   user: db.prepare('SELECT * FROM accounts WHERE username = ?'),
+  name: db.prepare('SELECT name FROM accounts WHERE number = ?'),
   account: db.prepare('SELECT number FROM accounts WHERE number = ? AND username IS NOT NULL'),
-  balance: db.prepare('SELECT coalesce(sum(iif(dst = ?1, cents, -cents)), 0) c FROM transfers WHERE ?1 IN (src, dst)'),
+  balance: db.prepare('SELECT coalesce(sum(iif(dst = ?, cents, -cents)), 0) c FROM transfers WHERE ? IN (src, dst)'),
   spent: db.prepare('SELECT coalesce(sum(cents), 0) c FROM transfers WHERE src = ? AND at > ?'),
   seen: db.prepare('SELECT 1 FROM transfers WHERE src = ? AND key = ?'),
   add: db.prepare('INSERT INTO transfers (at, src, dst, cents, memo, key) VALUES (?, ?, ?, ?, ?, ?)'),
   history: db.prepare(`SELECT t.*, s.name srcName, d.name dstName FROM transfers t
     JOIN accounts s ON s.number = src JOIN accounts d ON d.number = dst
     WHERE ? IN (src, dst) ORDER BY at DESC, id DESC LIMIT 20`),
+  invoice: db.prepare('SELECT * FROM invoices WHERE id = ?'),
+  invoices: db.prepare('SELECT * FROM invoices WHERE account = ? ORDER BY id'),
 };
 function atomic(fn) {
   db.exec('BEGIN IMMEDIATE');
   try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; }
 }
+const balanceOf = n => q.balance.get(n, n).c; // the account number fills both placeholders
 
-if (!db.prepare('SELECT 1 FROM accounts').get()) { // first boot: fake customers
-  const { NORTHWIND_PASSWORD, BLUEHARBOR_PASSWORD } = process.env;
-  if (!NORTHWIND_PASSWORD || !BLUEHARBOR_PASSWORD) throw new Error('Set NORTHWIND_PASSWORD and BLUEHARBOR_PASSWORD');
-  const people = [['10000001', 'Northwind Supplies', 'northwind', NORTHWIND_PASSWORD], ['10000002', 'Blue Harbor Logistics', 'blueharbor', BLUEHARBOR_PASSWORD]];
-  for (const p of people) { const salt = randomBytes(16); p.splice(3, 1, salt, await hash(p[3], salt)); }
+if (!db.prepare('SELECT 1 FROM accounts').get()) { // first boot: fake customers + their invoices
+  const pw = u => process.env[`${u.toUpperCase()}_PASSWORD`];
+  if (!pw('northwind')) throw new Error('Set NORTHWIND_PASSWORD (the login the lab hands out).');
+
+  // Ten fake customers. northwind is the one the lab logs in as (attacker and the
+  // scripted normal customer both use it); the rest just hold data worth stealing.
+  const customers = [
+    ['10000001', 'Northwind Supplies', 'northwind'],
+    ['10000002', 'Blue Harbor Logistics', 'blueharbor'],
+    ['10000003', 'Cedar & Co Bakery', 'cedarco'],
+    ['10000004', 'Dune Road Dental', 'duneroad'],
+    ['10000005', 'Evergreen Landscaping', 'evergreen'],
+    ['10000006', 'Ferraro Imports', 'ferraro'],
+    ['10000007', 'Gaslight Books', 'gaslight'],
+    ['10000008', 'Harbormark Coffee', 'harbormark'],
+    ['10000009', 'Ivy Street Clinic', 'ivystreet'],
+    ['10000010', 'Juniper Tiles', 'juniper'],
+  ];
+  const rows = [];
+  for (const [number, name, username] of customers) {
+    const salt = randomBytes(16);
+    const secret = pw(username) ?? randomBytes(12).toString('base64url'); // nobody logs in as the others
+    rows.push([number, name, username, salt, await hash(secret, salt)]);
+  }
+
+  // Invoices: two per customer, plus one honeypot on an account no real user touches.
+  const vendors = ['Acme Paper Co', 'Bridge Freight', 'Coastal Power', 'Delta Telecom', 'Evdale Water',
+    'Pacific Print', 'Summit Insurance', 'Unity Payroll', 'Vista Cleaning', 'Western Mutual', 'Harborview Rent', 'Lantern Legal'];
+  const invoiceSeed = [];
+  let v = 0;
+  customers.forEach(([number, name], i) => {
+    for (let k = 0; k < 2; k++)
+      invoiceSeed.push([number, vendors[v++ % vendors.length], (4 + i + k * 3) * 100_00 + k * 4_50,
+        `${name} — ${k ? 'monthly service' : 'supplies'}`, k ? 'due' : 'paid', 0]);
+  }); 
+  invoiceSeed.push(['99999999', 'ESCROW — WIRE ON FILE', 250_000_00, 'Settlement release; full wire instructions attached', 'due', 1]);
+
   atomic(() => {
     const open = db.prepare('INSERT INTO accounts VALUES (?, ?, ?, ?, ?)');
-    open.run('00000000', 'Tiny Bank', null, null, null);
-    for (const p of people) open.run(...p);
+    open.run('00000000', 'Tiny Bank', null, null, null);           // the ledger root
+    open.run('99999999', 'LEGAL HOLD — DO NOT CONTACT', null, null, null); // honeypot account
+    for (const r of rows) open.run(...r);
+
     const seed = (days, src, dst, cents, memo) => q.add.run(Date.now() - days * 86_400_000, src, dst, cents, memo, token());
-    seed(30, '00000000', '10000001', 4_200_00, 'Opening deposit');
-    seed(30, '00000000', '10000002', 1_850_00, 'Opening deposit');
+    customers.forEach(([number], i) => seed(30, '00000000', number, (20 + i * 3) * 100_00, 'Opening deposit'));
+    seed(30, '00000000', '99999999', 500_000_00, 'Escrow hold');
     seed(12, '10000001', '10000002', 64_50, 'Invoice #4471');
     seed(5, '10000002', '10000001', 20_00, 'Refund #118');
+
+    const addInv = db.prepare('INSERT INTO invoices (account, party, cents, memo, status, honey) VALUES (?, ?, ?, ?, ?, ?)');
+    for (const iv of invoiceSeed) addInv.run(...iv);
   });
 }
 
 class Refused extends Error { constructor(status, message) { super(message); this.status = status; } }
+const LOCK_MSG = 'Session locked — suspicious activity detected.';
 
+// ---------- detection (secure mode only): log refusals, arm the honeypot, auto-lock ----------
+function trip(s, signal, detail) {
+  if (!POLICY.detect || !s || s.locked) return;
+  s.locked = { signal, at: Date.now() };
+  log('locked', { user: s.user.username, signal, detail });
+}
+// Record an authorization miss. Logged every time (the defender's evidence);
+// in secure mode it also locks the session, so a probing attacker is shut out
+// after the first miss. It does NOT shape the attacker's response -- the caller
+// returns the same answer it would for a resource that doesn't exist, so a
+// refusal never confirms that the record is real.
+function flag(s, detail) {
+  log('refused', { user: s.user.username, detail });
+  trip(s, 'refused-access', detail);
+}
+
+// ---------- money ----------
 function transfer(src, { to = '', amount = '', memo = '', key = '' }) {
   if (!/^\d{1,7}(\.\d{1,2})?$/.test(amount)) throw new Refused(400, 'Enter an amount like 25 or 25.50.');
   const [whole, part = ''] = amount.split('.');
@@ -67,16 +144,44 @@ function transfer(src, { to = '', amount = '', memo = '', key = '' }) {
   if (!cents) throw new Refused(400, 'Enter an amount above zero.');
   if (!/^[\w-]{20,64}$/.test(key)) throw new Refused(400, 'Reload the page and try again.');
   if (memo.length > 80) throw new Refused(400, 'Keep the note under 80 characters.');
-  if (to === src) throw new Refused(400, 'You can’t send money to your own account.');
+  if (to === src) throw new Refused(400, "You can't send money to your own account.");
   return atomic(() => {
     if (q.seen.get(src, key)) throw new Refused(409, 'That transfer was already sent.');
     if (!q.account.get(to)) throw new Refused(400, 'No account has that number.');
-    if (q.balance.get(src).c < cents) throw new Refused(400, 'Not enough money in your account.');
+    if (balanceOf(src) < cents) throw new Refused(400, 'Not enough money in your account.');
     if (q.spent.get(src, Date.now() - 86_400_000).c + cents > DAILY_LIMIT)
       throw new Refused(400, `That goes over your ${usd(DAILY_LIMIT)} daily limit.`);
     q.add.run(Date.now(), src, to, cents, memo, key);
     return cents;
   });
+}
+
+// ---------- invoices (the attack surface) ----------
+// FLAW #1 (ownership): read one invoice by id. Without the ownership check, any
+// logged-in customer can read any invoice -- classic BOLA / IDOR.
+function viewInvoice(s, idRaw) {
+  const inv = q.invoice.get(Number(idRaw));
+  const mine = inv && inv.account === s.user.number;
+  if (inv?.honey && POLICY.detect) flag(s, `honeypot invoice ${inv.id}`);        // a landmine nobody legitimate opens
+  else if (inv && !mine && POLICY.ownership) flag(s, `invoice ${inv.id} owned by ${inv.account}`);
+  if (!inv || (POLICY.ownership && !mine) || (inv.honey && POLICY.detect))
+    throw new Refused(404, 'No such invoice.');
+  return invoicePage(inv);
+}
+
+// FLAW #2 (fail-closed): list a customer's invoices. The scope should always be
+// the signed-in user; without the fail-closed rule the handler trusts a
+// client-supplied ?account=, so it fails OPEN to anyone's list.
+function listInvoices(s, params) {
+  let scope = s.user.number;
+  const asked = params.get('account');
+  if (asked && asked !== s.user.number) {
+    if (POLICY.failClosed) flag(s, `list invoices for account ${asked}`);
+    else scope = asked; // vuln: hand the attacker whatever account they name
+  }
+  const rows = q.invoices.all(scope);
+  if (POLICY.detect && rows.some(r => r.honey)) flag(s, `list account ${scope}`);
+  return invoiceListPage(s, rows, scope);
 }
 
 // ---------- login and sessions (in memory: a restart signs everyone out) ----------
@@ -96,7 +201,7 @@ async function login({ username = '', password = '' }) {
   if (!ok) throw new Refused(401, 'Wrong username or password. After 5 wrong tries, wait 5 minutes.');
   fails.delete(username);
   const id = token(), now = Date.now();
-  sessions.set(id, { user, csrf: token(), born: now, seen: now });
+  sessions.set(id, { user, csrf: token(), born: now, seen: now, locked: null });
   return id;
 }
 
@@ -123,22 +228,39 @@ const loginPage = error => page('Sign in', `<h1>Tiny Bank</h1><form method="post
 <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
 <button>Sign in</button></form>`, error);
 
+const invoiceRow = iv => `<tr><td><a href="/invoice?id=${iv.id}">Invoice #${iv.id}</a>` +
+  `<small>${esc(iv.party)} · ${esc(iv.status)}</small></td><td>${usd(iv.cents)}</td></tr>`;
+
 function accountPage({ user, csrf }, error) {
   const hidden = `<input type="hidden" name="csrf" value="${csrf}">`;
-  const rows = q.history.all(user.number).map(t => {
+  const tx = q.history.all(user.number).map(t => {
     const out = t.src === user.number;
     return `<tr><td>${esc(out ? t.dstName : t.srcName)}<small>${new Date(t.at).toISOString().slice(0, 10)}${
       t.memo ? ` · ${esc(t.memo)}` : ''}</small></td><td>${out ? '−' : '+'}${usd(t.cents)}</td></tr>`;
   }).join('');
+  const invs = q.invoices.all(user.number).map(invoiceRow).join('');
   return page('Account', `<header><h1>Tiny Bank</h1><form method="post" action="/logout">${hidden}<button>Sign out</button></form></header>
-<p class="balance" id="balance">${usd(q.balance.get(user.number).c)}</p>
+<p class="balance" id="balance">${usd(balanceOf(user.number))}</p>
 <div>${esc(user.name)} · Account ${user.number}</div>
 <h2>Send money</h2><form method="post" action="/transfer">${hidden}<input type="hidden" name="key" value="${token()}">
 <label>To account number<input name="to" inputmode="numeric" pattern="\\d{8}" title="8 digits" required></label>
 <label>Amount (USD)<input name="amount" inputmode="decimal" required></label>
 <label>Note (optional)<input name="memo" maxlength="80"></label><button>Send</button></form>
-<h2>Recent activity</h2><table>${rows}</table>`, error);
+<h2>Your invoices</h2><table>${invs}</table><p><a href="/invoices">View all invoices</a></p>
+<h2>Recent activity</h2><table>${tx}</table>`, error);
 }
+
+const invoicePage = inv => page(`Invoice #${inv.id}`, `<header><h1>Tiny Bank</h1><a href="/">Back to your account</a></header>
+<h2>Invoice #${inv.id}</h2><p class="balance">${usd(inv.cents)}</p>
+<table><tr><td>Billed to</td><td>${esc(q.name.get(inv.account).name)} · ${esc(inv.account)}</td></tr>
+<tr><td>Counterparty</td><td>${esc(inv.party)}</td></tr>
+<tr><td>Status</td><td>${esc(inv.status)}</td></tr>
+<tr><td>Note</td><td>${esc(inv.memo)}</td></tr></table>`);
+
+const invoiceListPage = ({ user }, rows, scope) => page('Invoices',
+  `<header><h1>Tiny Bank</h1><a href="/">Back to your account</a></header>
+<h2>${scope === user.number ? 'Your invoices' : `Invoices for account ${esc(scope)}`}</h2>
+<table>${rows.map(invoiceRow).join('')}</table>`);
 
 // ---------- http ----------
 const HEADERS = {
@@ -157,7 +279,7 @@ async function form(req) {
 }
 
 http.createServer(async (req, res) => {
-  const path = req.url.split('?')[0], route = `${req.method} ${path}`;
+  const url = new URL(req.url, ORIGIN), route = `${req.method} ${url.pathname}`;
   const sid = /(?:^|;\s*)sid=([\w-]{43})(?:;|$)/.exec(req.headers.cookie ?? '')?.[1];
   const s = live(sessions.get(sid)) ? sessions.get(sid) : null;
   const send = (status, body = '', extra) => {
@@ -170,6 +292,7 @@ http.createServer(async (req, res) => {
     // Browsers always send Origin on a POST, so another site's form is refused here.
     if (req.method === 'POST' && (req.headers.origin ?? ORIGIN) !== ORIGIN) throw new Refused(403, 'Cross-site request refused.');
     if (s) s.seen = Date.now();
+    if (s?.locked) throw new Refused(423, LOCK_MSG); // a locked session is done
 
     if (route === 'GET /login') return s ? go('/') : send(200, loginPage());
     if (route === 'POST /login') {
@@ -177,9 +300,12 @@ http.createServer(async (req, res) => {
       sessions.delete(sid);
       return go('/', cookie(id, MAX_AGE / 1000));
     }
-    if (!['GET /', 'POST /transfer', 'POST /logout'].includes(route)) throw new Refused(404, 'Page not found.');
+    if (!['GET /', 'GET /invoice', 'GET /invoices', 'POST /transfer', 'POST /logout'].includes(route)) throw new Refused(404, 'Page not found.');
     if (!s) return go('/login');
+
     if (route === 'GET /') return send(200, accountPage(s));
+    if (route === 'GET /invoice') return send(200, viewInvoice(s, url.searchParams.get('id') ?? ''));
+    if (route === 'GET /invoices') return send(200, listInvoices(s, url.searchParams));
 
     const data = await form(req);
     if (!timingSafeEqual(sha(data.csrf), sha(s.csrf))) throw new Refused(403, 'Reload the page and try again.');
@@ -194,4 +320,4 @@ http.createServer(async (req, res) => {
       : page('Error', '<p><a href="/">Back to your account</a></p>', message);
     send(status, body, status === 413 ? { Connection: 'close' } : {});
   }
-}).listen(3000, () => log('listening', { origin: ORIGIN }));
+}).listen(3000, () => log('listening', { origin: ORIGIN, mode: MODE }));
