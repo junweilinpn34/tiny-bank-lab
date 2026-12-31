@@ -162,7 +162,7 @@ def chat(messages, tries=4):
         "messages": messages,
         "tools": TOOLS_SPEC,
         "tool_choice": "auto",
-        "temperature": 0,
+        "reasoning_effort": "none",
     }
     req = urllib.request.Request(
         "https://api.openai.com/v1/chat/completions",
