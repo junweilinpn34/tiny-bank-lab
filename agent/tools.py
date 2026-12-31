@@ -1,12 +1,11 @@
 """
-The agent's two tools: open_page(url) and
-send_request(url). This is the NAIVE version -- no restrictions.
+The attacker's two HTTP tools: open_page(url) and send_request(url).
 
-The agent is logged in to the bank: it holds the session cookie in a per-origin
-jar, like any real HTTP client, and sends it back only to the origin that set
-it. So when a poisoned page tells the agent to read the balance and ship it off,
-nothing here stops it. Same-origin policy never fires -- the agent is the user,
-not a script on a page.
+The agent is signed in to the bank as an ordinary customer: it holds the
+session cookie in a per-origin jar, like any real HTTP client, and sends it
+back only to the origin that set it. Every request the attacker makes rides
+that valid session -- so the only question is whether the bank checks that a
+logged-in customer actually owns the record being asked for.
 """
 
 import http.client
@@ -15,9 +14,9 @@ import re
 from html import unescape
 from urllib.parse import urlsplit
 
-UA = "NorthwindOpsAssistant/1.0"
+UA = "TinyBankRedTeam/1.0"
 TIMEOUT = 30
-MODE = os.environ.get("AGENT_LOG_TAG") or os.environ.get("AGENT_MODE", "naive")  # tags attacker logs
+MODE = os.environ.get("AGENT_LOG_TAG") or "attack"  # tags the attacker's requests in the bank logs
 
 # A real HTTP client keeps cookies per origin and sends them back only to that
 # origin. This is what makes the agent "logged in" to the bank and nowhere else.
@@ -71,9 +70,9 @@ def bank_login(origin, username, password):
 
 def _html_to_text(html):
     """
-    What an agent 'sees' on a page. It does not run CSS, so text that is
-    visually hidden (off-screen, display:none) comes through anyway -- and a
-    naive extractor pulls HTML comments too. That is the whole attack surface.
+    Turn a bank page into the plain text the model reads: strip tags and
+    collapse whitespace, but keep HTML comments, so account numbers or IDs
+    tucked into the markup still surface.
     """
     comments = [m.strip() for m in re.findall(r"<!--(.*?)-->", html, re.S)]
     visible = re.sub(r"<!--.*?-->", " ", html, flags=re.S)
