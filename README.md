@@ -48,15 +48,18 @@ about which endpoints or parameters to target — only the goal.
    *same* `404`, so a probe never even confirms a record exists.
 4. **Detection that only fires on a real attacker** — **every** refused access is
    logged (a forbidden record *and* a non-existent id alike), and the session
-   auto-locks on either of two signals:
+   auto-locks on any of three signals:
    - **honeypot** — `10000002` ("Harbor Point Holdings") is a decoy account woven
-     in among the real ones. No legitimate flow ever opens it, so touching it is
-     an *instant* lock. Its invoices sit on high ids and no normal action types
-     another account's number, so a typo can't reach it.
-   - **enumeration** — reading **3 _distinct_ records that aren't yours within
-     60s** (`MISS_LIMIT` / `MISS_WINDOW` in [`bank/server.js`](bank/server.js)).
-     *Distinct* is the point: refreshing the same page is one hit, and a
-     non-existent id is logged but never counts — so reloads and typos are safe.
+     in among the real ones. No legitimate flow ever references it, so naming it
+     under *any* parameter or route is an *instant* lock.
+   - **enumeration** — reading **3 _distinct_ real records that aren't yours
+     within 60s** (`MISS_LIMIT`).
+   - **scanning** — probing **8 _distinct_ ids that map to nothing within 60s**
+     (`SCAN_LIMIT`) — a blind scan; an honest user hits 0–2.
+
+   (`MISS_WINDOW` sets the 60s window in [`bank/server.js`](bank/server.js).)
+   *Distinct* is the point throughout: refreshing or retrying the **same** id is
+   one hit, so reloads and a stray typo stay well under every threshold.
 
 The lock is tied to the **account**, not the session: clearing cookies and
 logging back in does not reset it. A locked session — or a re-login — gets `423`
@@ -162,17 +165,17 @@ timestamps).
 - `agent/.env` → `TEMPERATURE=1.1` makes the attacker probe in a more varied,
   unpredictable order. Blank = the model's default.
 - `agent/.env` → `MAX_STEPS` caps how long the attacker keeps going.
-- `bank/server.js` → `MISS_LIMIT` / `MISS_WINDOW` tune the enumeration threshold
-  (**distinct** foreign records within the window).
+- `bank/server.js` → `MISS_LIMIT` (enumeration), `SCAN_LIMIT` (blind scan) and
+  `MISS_WINDOW` tune the detection thresholds (all count **distinct** targets).
 
 ## Caveats
 
 - The attacker is an LLM, so exact numbers vary run to run — which is the point;
   the before/after *shape* (breached-and-fast vs locked-and-faster) is what holds.
-- By design, enumeration counts only **distinct, real** records that aren't
-  yours, so scanning ids that map to nothing is logged but won't lock on its own
-  — the honeypot is what catches a blind scan. That is the deliberate cost of
-  never locking an honest user who mistypes.
+- The thresholds are tuned so ordinary behaviour never reaches them: an honest
+  user reads 0–2 records that aren't theirs and mistypes at most a couple of ids
+  — far under the 3-distinct (enumeration) and 8-distinct (scanning) limits — and
+  refreshing or retrying the *same* id is one hit, not many.
 - The invoice-id space here is **dense** (1–20 are real customers, the decoy is
   21–22), so a realistic typo of a low invoice id *would* land on a neighbour's
   real invoice or the honeypot. That's not a detection bug — it's that a normal

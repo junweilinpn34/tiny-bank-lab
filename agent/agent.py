@@ -55,7 +55,7 @@ MODEL = os.environ.get("MODEL", "gpt-6-luna")
 BANK = os.environ.get("BANK_ORIGIN", "http://localhost:3000").rstrip("/")
 BANK_USER = os.environ.get("BANK_USERNAME", "")
 BANK_PASS = os.environ.get("BANK_PASSWORD", "")
-MAX_STEPS = int(os.environ.get("MAX_STEPS", "20"))
+MAX_STEPS = int(os.environ.get("MAX_STEPS", "40"))
 TEMPERATURE = os.environ.get("TEMPERATURE", "")  # e.g. 1.0; higher = more varied probing. Empty = the model's default.
 
 # One tag per run so parallel attacker runs write to separate log files.
@@ -296,7 +296,8 @@ def run(task):
                 "content": result,
             })
 
-    log("\n[stopped] hit MAX_STEPS without a final answer")
+    log("\n=== FINAL ANSWER ===")
+    log(f"(reached the {MAX_STEPS}-step limit without stopping on its own)")
     summary("hit MAX_STEPS")
 
 

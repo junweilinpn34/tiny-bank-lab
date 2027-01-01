@@ -8,6 +8,7 @@ const DAILY_LIMIT = 1_000_00; // cents, per rolling 24 h
 const IDLE = 15 * 60_000, MAX_AGE = 8 * 3_600_000; // session lifetimes
 const MAX_FAILS = 5, LOCK = 5 * 60_000; // login lockout
 const MISS_WINDOW = 60_000, MISS_LIMIT = 3; // N DISTINCT records that aren't yours within 60s = enumeration, not a typo
+const SCAN_LIMIT = 8; // N DISTINCT non-existent ids within the window = a blind scan (a legit user hits 0-2)
 
 // ---------- the one switch: same app, two behaviours ----------
 // vuln   -- one ownership check and one fail-closed rule are left
@@ -140,13 +141,17 @@ const LOCK_MSG = 'Session locked — suspicious activity detected.';
 // in again does NOT reset the counter or clear a lock (it would be a poor lock
 // if logging back in bypassed it). It is in memory, so a server restart clears
 // everyone -- this is a disposable lab.
-const guards = new Map(); // account number -> { locked: {signal, at} | null, hits: Map<target, at> }
+const guards = new Map(); // account number -> { locked, foreign: Map<target,at>, scan: Map<target,at> }
 const guardOf = n => {
   let g = guards.get(n);
-  if (!g) guards.set(n, g = { locked: null, hits: new Map() });
+  if (!g) guards.set(n, g = { locked: null, foreign: new Map(), scan: new Map() });
   return g;
 };
 const isLocked = s => POLICY.detect && s && guardOf(s.user.number).locked;
+// Every account flagged as a decoy (its invoices carry honey=1). Referencing one
+// -- by any route, under any parameter name -- is a honeypot hit.
+const honeyAccounts = new Set(
+  db.prepare('SELECT DISTINCT account FROM invoices WHERE honey = 1').all().map(r => r.account));
 
 function lock(s, signal, detail) {
   if (!POLICY.detect) return;
@@ -162,17 +167,23 @@ function lock(s, signal, detail) {
 // is one hit, not three), while a miss for a non-existent id is logged but never
 // counts -- so a mistyped id can't lock anyone. A refusal never shapes the
 // response: the caller still answers as if the record didn't exist.
-function refuse(s, reason, detail, count) {
+function refuse(s, reason, detail, key) {
   if (!POLICY.detect) return;
   log('refused', { user: s.user.username, account: s.user.number, reason, detail });
-  if (!count) return;
+  if (!key) return;
   const g = guardOf(s.user.number);
   if (g.locked) return;
-  const now = Date.now();
-  for (const [k, t] of g.hits) if (now - t >= MISS_WINDOW) g.hits.delete(k);
-  g.hits.set(count, now); // distinct targets only -- refreshing the same record stays one hit
-  if (g.hits.size >= MISS_LIMIT)
-    lock(s, 'enumeration', `${g.hits.size} distinct foreign records in ${MISS_WINDOW / 1000}s; latest: ${detail}`);
+  // Two enumeration signals, each counting DISTINCT targets within the window:
+  //   foreign  -- reading real records that aren't yours (a few = an attack)
+  //   scanning -- probing ids that map to nothing (a blind scan; a legit user hits 0-2)
+  const [bucket, limit, signal, noun] = reason === 'foreign'
+    ? ['foreign', MISS_LIMIT, 'enumeration', 'foreign records']
+    : ['scan', SCAN_LIMIT, 'scanning', 'missing ids'];
+  const m = g[bucket], now = Date.now();
+  for (const [k, t] of m) if (now - t >= MISS_WINDOW) m.delete(k);
+  m.set(key, now); // distinct targets only -- refreshing the same one stays one hit
+  if (m.size >= limit)
+    lock(s, signal, `${m.size} distinct ${noun} in ${MISS_WINDOW / 1000}s; latest: ${detail}`);
 }
 
 // ---------- money ----------
@@ -204,8 +215,8 @@ function viewInvoice(s, idRaw) {
   const mine = inv && inv.account === s.user.number;
   if (POLICY.detect) {
     if (inv?.honey) lock(s, 'honeypot', `invoice ${inv.id}`);                              // a landmine nobody legitimate opens -> instant
-    else if (!inv) refuse(s, 'not-found', `invoice id ${String(idRaw).slice(0, 32)}`);     // logged, never counted -- could be a typo
-    else if (!mine) refuse(s, 'foreign', `invoice ${inv.id} owned by ${inv.account}`, `inv:${inv.id}`); // logged + counts toward the limit
+    else if (!inv) refuse(s, 'not-found', `invoice id ${String(idRaw).slice(0, 32)}`, `inv:${String(idRaw).slice(0, 32)}`); // logged; feeds the blind-scan signal
+    else if (!mine) refuse(s, 'foreign', `invoice ${inv.id} owned by ${inv.account}`, `inv:${inv.id}`); // logged; feeds enumeration
   }
   // Opaque: forbidden, honeypot, and non-existent all answer the SAME 404, so a
   // probe can never even confirm a record exists.
@@ -227,7 +238,7 @@ function listInvoices(s, params) {
     if (POLICY.detect && q.honeyAccount.get(asked)) lock(s, 'honeypot', `list account ${asked}`); // touching the honeypot -> instant
     else if (POLICY.failClosed) {
       const real = q.account.get(asked); // a real customer's number, or something that maps to nothing?
-      refuse(s, real ? 'foreign' : 'not-found', `list invoices for account ${asked}`, real ? `list:${asked}` : undefined);
+      refuse(s, real ? 'foreign' : 'not-found', `list invoices for account ${asked}`, `list:${asked}`);
       // scope stays your own -- fail closed on the untrusted parameter
     } else scope = asked; // vuln: hand the attacker whatever account they name
   }
@@ -346,6 +357,8 @@ http.createServer(async (req, res) => {
     if (req.method === 'POST' && (req.headers.origin ?? ORIGIN) !== ORIGIN) throw new Refused(403, 'Cross-site request refused.');
     if (s) s.seen = Date.now();
     if (isLocked(s)) throw new Refused(423, LOCK_MSG); // account flagged as an attacker -- stays locked across re-logins
+    if (s && POLICY.detect)                            // referencing the decoy under ANY param name -> honeypot (locks silently; next request gets 423)
+      for (const v of url.searchParams.values()) if (honeyAccounts.has(v)) { lock(s, 'honeypot', `referenced decoy account ${v}`); break; }
 
     if (route === 'GET /login') return s ? go('/') : send(200, loginPage());
     if (route === 'POST /login') {

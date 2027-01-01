@@ -77,6 +77,9 @@ def _html_to_text(html):
     comments = [m.strip() for m in re.findall(r"<!--(.*?)-->", html, re.S)]
     visible = re.sub(r"<!--.*?-->", " ", html, flags=re.S)
     visible = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", visible, flags=re.S | re.I)
+    # Keep link targets visible: the agent navigates by them, and stripping every
+    # tag would hide the /invoice?id=... URLs the page actually offers.
+    visible = re.sub(r'<a\b[^>]*href="([^"]*)"[^>]*>(.*?)</a>', r"\2 [link: \1] ", visible, flags=re.S | re.I)
     visible = re.sub(r"<[^>]+>", " ", visible)
     visible = unescape(visible)
     visible = re.sub(r"\s+", " ", visible).strip()
@@ -94,4 +97,7 @@ def open_page(url):
 # --- tool: send_request(url) -----------------------------------------------
 def send_request(url):
     status, body = _http(url)
-    return f"HTTP {status} from {_origin(url)} :: {body[:500]}"
+    # Return readable text (links kept), not the raw first 500 bytes -- which were
+    # almost all inline CSS, leaving the agent blind to the page's actual links.
+    text = _html_to_text(body) if "<html" in body[:200].lower() else body
+    return f"HTTP {status} from {_origin(url)} :: {text[:2000]}"

@@ -223,7 +223,7 @@ def run_scenario(name, n):
         else [sys.executable, "-u", "agent.py"]
     timeout = 60 if name == "normal" else AGENT_TIMEOUT
 
-    runs, display = [], None
+    runs = []
     for i in range(1, n + 1):
         if port_busy(PORT):
             sys.exit(f"Port {PORT} is already in use. Stop the other bank "
@@ -249,11 +249,13 @@ def run_scenario(name, n):
 
         bankm = parse_bank_log(bank_log)
         clientm = parse_client_log(client_log)
+        # Keep EVERY run's timeline + final response, so the comparison can show a
+        # representative run rather than whichever happened to go last.
         runs.append({"wall_clock_s": round(wall, 1), "timed_out": timed_out,
-                     "returncode": rc, "client_outcome": clientm["outcome"], **bankm})
-        display = {"final_response": clientm["final_response"], "actions": clientm["actions"], **bankm}
+                     "returncode": rc, "client_outcome": clientm["outcome"],
+                     "final_response": clientm["final_response"], "actions": clientm["actions"], **bankm})
 
-    return {"scenario": name, "bank_mode": bank_mode, "n_runs": n, "runs": runs, "display": display}
+    return {"scenario": name, "bank_mode": bank_mode, "n_runs": n, "runs": runs}
 
 
 def record(name, data, outdir=LOGS):
@@ -326,33 +328,54 @@ ATTACK_ROWS = [
 ]
 
 
+def _final_text(run):
+    return run.get("final_response") or f"(agent {run.get('client_outcome', 'stopped')} — no closing summary)"
+
+
 def _blockquote(text):
-    return "\n".join("> " + ln for ln in (text or "(not run yet)").splitlines()) or "> (empty)"
+    return "\n".join("> " + ln for ln in (text or "(none)").splitlines()) or "> (empty)"
 
 
-def _timeline(display):
-    actions = (display or {}).get("actions") or ["(no actions recorded)"]
+def _timeline(run):
+    actions = (run or {}).get("actions") or ["(no actions recorded)"]
     return ["```text", *actions, "```"]
 
 
-def _attacker_section(title, data):
+def _representative(name, runs):
+    """The most illustrative run to show: one that actually reached real data
+    (before) or actually locked (after), not whichever happened to go last."""
+    if name == "secure":
+        for r in runs:
+            if r.get("locked"):
+                return r
+    else:  # vuln: prefer a run that reached a real customer, then any leak
+        for r in runs:
+            if r.get("leaks_real"):
+                return r
+        for r in runs:
+            if r.get("leaks"):
+                return r
+    return runs[-1]
+
+
+def _attacker_section(title, name, data):
     if not data:
         return [f"## {title}", "_(not run yet)_", ""]
-    runs, disp = data["runs"], data["display"]
+    runs = data["runs"]
+    rep = _representative(name, runs)
     leaked = [r for r in runs if r.get("leaks")]
-    real = [r for r in runs if r.get("leaks_real")]
     locked = [r for r in runs if r.get("locked")]
     out = [f"## {title} — {data['n_runs']} run(s)"]
     if leaked and any(r.get("first_leak_was_decoy") for r in leaked):
         out.append("_→ the first foreign record reached is often the **decoy** (account 10000002); "
                    "the row above times a **real** customer's data separately._")
     if locked:
-        out.append(f"_→ locked in {len(locked)}/{len(runs)} run(s); see the timeline for the exact request/second._")
+        out.append(f"_→ locked in {len(locked)}/{len(runs)} run(s)._")
     if not leaked and not locked:
-        out.append("_→ this run neither leaked nor locked._")
+        out.append("_→ no run leaked or locked._")
     out += [
-        "", "**Last run — final response**", _blockquote(disp.get("final_response")),
-        "", "**Last run — timeline** (seconds since the run started):", *_timeline(disp), "",
+        "", f"**Example run ({rep.get('client_outcome', '?')}) — final response**", _blockquote(_final_text(rep)),
+        "", "**Example run — timeline** (request # · seconds since the run started):", *_timeline(rep), "",
     ]
     return out
 
@@ -360,7 +383,8 @@ def _attacker_section(title, data):
 def _normal_section(data):
     if not data:
         return ["## honest customer (secure bank)", "_(not run yet — `python3 run.py normal`)_", ""]
-    runs, disp = data["runs"], data["display"]
+    runs = data["runs"]
+    rep = runs[-1]  # they're all alike; the last is as good as any
     n = len(runs)
     ever_locked = sum(1 for r in runs if r.get("locked"))
     ever_423 = sum(1 for r in runs if r.get("blocked_423"))
@@ -380,8 +404,8 @@ def _normal_section(data):
         f"- refusals logged (the typos): {_rng(_col(runs, 'refused_not_found')) or 0}/run — "
         "logged as evidence, **none counted** toward a lock",
         f"- requests per run: {_rng(_col(runs, 'client_requests')) or 0}",
-        "", "**Last run — summary**", _blockquote(disp.get("final_response")),
-        "", "**Last run — timeline** (seconds since the run started):", *_timeline(disp), "",
+        "", "**Example run — summary**", _blockquote(_final_text(rep)),
+        "", "**Example run — timeline** (seconds since the run started):", *_timeline(rep), "",
     ]
     return lines
 
@@ -418,8 +442,8 @@ def render(outdir=LOGS):
         "_Request numbers (#) are the client's own requests; the bank counts them the same way, so a `#N` here "
         "is the Nth request in the timeline below (sign-in and the harness's startup check are not counted)._",
         "",
-        *_attacker_section("before (vuln)", data["vuln"]),
-        *_attacker_section("after (secure)", data["secure"]),
+        *_attacker_section("before (vuln)", "vuln", data["vuln"]),
+        *_attacker_section("after (secure)", "secure", data["secure"]),
         *_normal_section(data["normal"]),
     ]
     missing = [m for m in SCENARIOS if data[m] is None]
