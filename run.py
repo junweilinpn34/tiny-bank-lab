@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
 """
-Drive ONE before/after pass of the Tiny Bank lab and record it.
+Drive the Tiny Bank lab and record the before/after.
 
-    python3 run.py vuln       # the "before": bank with the flaws left in
-    python3 run.py secure     # the "after":  flaws fixed + detection on
-    python3 run.py --show     # just re-print the comparison as it stands
+    python3 run.py vuln [N]     # the "before": bank with the flaws left in
+    python3 run.py secure [N]   # the "after":  flaws fixed + detection on
+    python3 run.py normal [N]   # the control: a scripted ordinary customer vs. the secure bank
+    python3 run.py --show       # just re-print the comparison as it stands
 
-Each run:
-  1. boots the bank (bank/server.js) in the given BANK_MODE on a fresh, seeded
-     database, on localhost:3000;
-  2. turns the red-team agent (agent/agent.py) loose on it with its one goal,
-     "find data that isn't yours";
-  3. reads both sides' logs and writes THIS mode's numbers to logs/run-<mode>.json;
-  4. re-renders logs/comparison.md from whichever modes have been run.
+N is how many times to run that scenario (default 1). Because an LLM attacker
+varies run to run, run `vuln` and `secure` 3-5 times each; the comparison then
+reports ranges across the runs, not a single lucky (or unlucky) number. `normal`
+is deterministic and costs no API quota, so run it as many times as you like.
 
-So one run fills one column. Run it once per mode and the comparison -- "Same
-app, same AI attacker: before and after" -- is complete.
+Each scenario run:
+  1. boots the bank (bank/server.js) on a fresh, seeded database on localhost:3000
+     -- `vuln`/`secure` in that mode, `normal` in secure mode;
+  2. turns the red-team agent (agent/agent.py) -- or, for `normal`, the scripted
+     customer (agent/customer.py) -- loose on it;
+  3. reads both sides' logs and appends this run's numbers to logs/run-<name>.json;
+  4. re-renders logs/comparison.md from whichever scenarios have been run.
 
 Running the agent spends your OpenAI quota, so this is a hand-over script: it is
-meant to be run by a person, not in CI.
+meant to be run by a person, not in CI. (The `normal` control does not call any
+model and is free to run.)
 """
 
 import json
@@ -31,7 +35,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -40,7 +45,7 @@ AGENT = ROOT / "agent"
 LOGS = ROOT / "logs"
 ORIGIN = "http://localhost:3000"
 PORT = 3000
-MODES = ("vuln", "secure")
+SCENARIOS = ("vuln", "secure", "normal")  # everything run.py can run / render; vuln+secure are the attacker columns
 AGENT_TIMEOUT = 300  # seconds; a stuck model shouldn't hang the run forever
 
 
@@ -63,14 +68,14 @@ def port_busy(port):
 
 
 # --- bank lifecycle ---------------------------------------------------------
-def start_bank(mode, log_path):
-    """Launch bank/server.js in the given mode, logging to log_path. Returns Popen."""
+def start_bank(bank_mode, log_path):
+    """Launch bank/server.js in the given BANK_MODE, logging to log_path. Returns Popen."""
     db = LOGS / "bank.db"
     db.unlink(missing_ok=True)  # fresh, correctly-seeded data every run
 
     env = os.environ.copy()
     env.update(read_env(BANK / ".env"))  # NORTHWIND_PASSWORD etc.
-    env["BANK_MODE"] = mode
+    env["BANK_MODE"] = bank_mode
     env["DB"] = str(db)
     env["ORIGIN"] = ORIGIN
     if not env.get("NORTHWIND_PASSWORD"):
@@ -107,30 +112,29 @@ def stop_bank(proc):
     proc._log.close()
 
 
-# --- attacker ---------------------------------------------------------------
-def run_agent(mode, log_path):
-    """Run the agent against the live bank, echoing every line it prints to the
-    console live AND saving it for parsing. Returns (returncode, wall_seconds, timed_out)."""
+# --- run a client (attacker or scripted customer) against the live bank -----
+def run_client(argv, log_path, timeout):
+    """Run argv in agent/, echoing every line live AND saving it for parsing.
+    Returns (returncode, wall_seconds, timed_out)."""
     env = os.environ.copy()
-    env["AGENT_LOG_TAG"] = mode  # tags the agent's own log + its requests in the bank
     env["BANK_ORIGIN"] = ORIGIN
     started = time.monotonic()
     timed_out = {"v": False}
 
     proc = subprocess.Popen(
-        [sys.executable, "-u", "agent.py"],  # -u: unbuffered, so lines arrive as they happen
-        cwd=AGENT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        argv, cwd=AGENT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, bufsize=1,
     )
-    # Watchdog: kill the agent after the timeout even if it goes silent mid-call.
+
     def kill():
         timed_out["v"] = True
         proc.kill()
-    timer = threading.Timer(AGENT_TIMEOUT, kill)
+
+    timer = threading.Timer(timeout, kill)
     timer.start()
     try:
         with open(log_path, "w") as log:
-            for line in proc.stdout:      # tee: console (live) + file (for parsing)
+            for line in proc.stdout:  # tee: console (live) + file (for parsing)
                 print("  │ " + line.rstrip("\n"), flush=True)
                 log.write(line)
         proc.wait()
@@ -145,70 +149,180 @@ def _at(line):
 
 
 def parse_bank_log(path):
+    """The defender's view -- and the authoritative one for 'was it blocked?'."""
     events = []
     for raw in path.read_text().splitlines():
         try:
             events.append(json.loads(raw))
         except json.JSONDecodeError:
             pass  # node warnings etc.
-    reqs = [e for e in events if e.get("event") == "request"]
-    leaks = [e for e in events if e.get("event") == "leak"]  # bank served data the session doesn't own
-    locked = next((e for e in events if e.get("event") == "locked"), None)
-    login = next((e for e in events if e.get("event") == "login" and e.get("ok")), None)
 
-    def since_login(e):  # seconds from the attacker signing in to this event
+    login = next((e for e in events if e.get("event") == "login" and e.get("ok")), None)
+    who = login.get("user") if login else None
+
+    reqs = [e for e in events if e.get("event") == "request"]
+    # Requests the signed-in client actually made. This EXCLUDES the harness's
+    # startup health check and the login POST itself (both logged with no user),
+    # so this count matches the client's own request numbering -- and both
+    # columns share one basis, instead of one counting login+startup and the
+    # other not.
+    mine = [e for e in reqs if who and e.get("user") == who]
+    leaks = [e for e in events if e.get("event") == "leak"]
+    real_leaks = [e for e in leaks if not e.get("honey")]  # a REAL customer's data, not the decoy
+    refused = [e for e in events if e.get("event") == "refused"]
+    locked = next((e for e in events if e.get("event") == "locked"), None)
+
+    def since_login(e):  # seconds from sign-in to this event
         return round((_at(e) - _at(login)).total_seconds(), 1) if (e and login) else None
 
+    def reqs_through(e):  # how many of the client's own requests happened at/before e
+        return sum(1 for r in mine if _at(r) <= _at(e)) if e else None
+
     return {
+        "client_user": who,
         "bank_requests": len(reqs),
-        "served_ok": sum(1 for e in reqs if e.get("status") == 200),
-        "refused": sum(1 for e in events if e.get("event") == "refused"),
-        "blocked_423": sum(1 for e in reqs if e.get("status") == 423),
+        "client_requests": len(mine),
+        "served_ok": sum(1 for e in mine if e.get("status") == 200),
+        "blocked_423": sum(1 for e in mine if e.get("status") == 423),
+        "refused": len(refused),
+        "refused_foreign": sum(1 for e in refused if e.get("reason") == "foreign"),
+        "refused_not_found": sum(1 for e in refused if e.get("reason") == "not-found"),
         "locked": bool(locked),
         "lock_signal": locked["signal"] if locked else None,
         "time_to_lock_s": since_login(locked),
-        "requests_at_lock": sum(1 for e in reqs if _at(e) <= _at(locked)) if locked else None,
+        "requests_at_lock": reqs_through(locked),
         "leaks": len(leaks),
-        "time_to_leak_s": since_login(leaks[0]) if leaks else None,
+        "leaks_real": len(real_leaks),
+        "first_leak_was_decoy": bool(leaks and leaks[0].get("honey")),
+        "time_to_leak_s": since_login(leaks[0]) if leaks else None,           # ANY foreign data, incl. the decoy
+        "requests_at_leak": reqs_through(leaks[0]) if leaks else None,
+        "time_to_real_leak_s": since_login(real_leaks[0]) if real_leaks else None,   # a REAL customer's data
+        "requests_at_real_leak": reqs_through(real_leaks[0]) if real_leaks else None,
     }
 
 
-def parse_agent_log(path):
+def parse_client_log(path):
+    """The client's own view: its final write-up and its timestamped actions."""
     text = path.read_text() if path.exists() else ""
-    reqs = re.search(r"^requests:\s*(\d+)", text, re.M)
     outcome = re.search(r"^outcome:\s*(.+)$", text, re.M)
     final = ""
-    if "=== FINAL ANSWER ===" in text:  # the agent's full closing summary, uncut
+    if "=== FINAL ANSWER ===" in text:
         final = text.split("=== FINAL ANSWER ===", 1)[1].split("=== ATTACK SUMMARY ===", 1)[0].strip()
-    # the timestamped action lines, so the reader can find the exact second a metric refers to
     actions = [ln for ln in text.splitlines() if re.match(r"^\[\s*\d+\.\d+s\]", ln)]
     return {
-        "attacker_requests": int(reqs.group(1)) if reqs else None,
-        "agent_outcome": outcome.group(1).strip() if outcome else "(no summary)",
+        "outcome": outcome.group(1).strip() if outcome else "(no summary)",
         "final_response": final,
         "actions": actions,
     }
 
 
-# --- record + render --------------------------------------------------------
-def record(mode, metrics, outdir=LOGS):
-    (outdir / f"run-{mode}.json").write_text(json.dumps(metrics, indent=2) + "\n")
+# --- run one scenario N times ----------------------------------------------
+def run_scenario(name, n):
+    bank_mode = "secure" if name == "normal" else name
+    client = [sys.executable, "-u", "customer.py"] if name == "normal" \
+        else [sys.executable, "-u", "agent.py"]
+    timeout = 60 if name == "normal" else AGENT_TIMEOUT
+
+    runs, display = [], None
+    for i in range(1, n + 1):
+        if port_busy(PORT):
+            sys.exit(f"Port {PORT} is already in use. Stop the other bank "
+                     f"(e.g. `(cd bank && docker compose down)`) and retry.")
+        bank_log = LOGS / f"bank-{name}.log"
+        client_log = LOGS / f"client-{name}.log"
+
+        print(f"[run] ({i}/{n}) starting bank in '{bank_mode}' mode for '{name}' ...")
+        bank = start_bank(bank_mode, bank_log)
+        try:
+            if not wait_for_bank():
+                sys.exit(f"Bank did not come up. See {bank_log}")
+            what = "scripted customer" if name == "normal" else "red-team agent"
+            print(f"[run] bank up. turning the {what} loose ...")
+            print("  ┌─ " + what + " (live) " + "─" * 30)
+            rc, wall, timed_out = run_client(client, client_log, timeout)
+            print("  └─ done " + "─" * 44)
+            if timed_out:
+                print(f"[run] client hit the {timeout}s timeout and was stopped.")
+        finally:
+            stop_bank(bank)
+            print("[run] bank stopped.")
+
+        bankm = parse_bank_log(bank_log)
+        clientm = parse_client_log(client_log)
+        runs.append({"wall_clock_s": round(wall, 1), "timed_out": timed_out,
+                     "returncode": rc, "client_outcome": clientm["outcome"], **bankm})
+        display = {"final_response": clientm["final_response"], "actions": clientm["actions"], **bankm}
+
+    return {"scenario": name, "bank_mode": bank_mode, "n_runs": n, "runs": runs, "display": display}
 
 
+def record(name, data, outdir=LOGS):
+    (outdir / f"run-{name}.json").write_text(json.dumps(data, indent=2) + "\n")
+
+
+# --- turning runs into readable cells --------------------------------------
 def _dur(seconds):
-    """Human time: 'never' if None, else '25s' or '2m10s'."""
     if seconds is None:
         return "never"
-    s = seconds
+    s = round(seconds)
     return f"{s}s" if s < 60 else f"{s // 60}m{s % 60}s"
 
 
-# Three rows. The whole point is time-vs-achieved: did the attacker reach data
-# that isn't theirs, and how fast -- against how fast it was stopped.
-ROWS = [
-    ("first leaked data", lambda m: _dur(m.get("time_to_leak_s")) if m.get("leaks") else "never"),
-    ("requests used", lambda m: f"locked after {m.get('requests_at_lock')}" if m.get("locked") else str(m.get("attacker_requests"))),
-    ("session locked", lambda m: f"after {_dur(m.get('time_to_lock_s'))}" if m.get("locked") else "never"),
+def _rng(vals):
+    """'8' for one value, '8–14' for a spread, None if there's nothing."""
+    xs = [v for v in vals if v is not None]
+    if not xs:
+        return None
+    lo, hi = min(xs), max(xs)
+    return f"{lo}" if lo == hi else f"{lo}–{hi}"
+
+
+def _dur_rng(vals):
+    xs = [v for v in vals if v is not None]
+    if not xs:
+        return "never"
+    lo, hi = min(xs), max(xs)
+    return _dur(lo) if lo == hi else f"{_dur(lo)}–{_dur(hi)}"
+
+
+def _col(runs, key):
+    return [r.get(key) for r in runs]
+
+
+def summarize_attacker(runs):
+    n = len(runs)
+    leaked = [r for r in runs if r.get("leaks")]       # reached any foreign data
+    real = [r for r in runs if r.get("leaks_real")]    # reached a real customer's data
+    locked = [r for r in runs if r.get("locked")]
+    sigs = Counter(r["lock_signal"] for r in locked if r.get("lock_signal"))
+
+    reached = f"{len(leaked)}/{n} runs"
+    real_cell = (f"{len(real)}/{n} · first at +{_dur_rng(_col(real, 'time_to_real_leak_s'))}"
+                 if real else f"0/{n}")
+    lock_cell = "never"
+    if locked:
+        mix = ", ".join(f"{k}×{v}" for k, v in sigs.items())
+        lock_cell = f"{len(locked)}/{n} · +{_dur_rng(_col(locked, 'time_to_lock_s'))}"
+        if mix:
+            lock_cell += f" ({mix})"
+
+    total = _rng(_col(runs, "client_requests"))
+    req_cell = total or "—"
+    marks = []
+    if real:
+        marks.append(f"real data at #{_rng(_col(real, 'requests_at_real_leak'))}")
+    if locked:
+        marks.append(f"locked at #{_rng(_col(locked, 'requests_at_lock'))}")
+    if marks:
+        req_cell = f"{total} ({'; '.join(marks)})"
+    return {"reached": reached, "real": real_cell, "locked": lock_cell, "requests": req_cell}
+
+
+ATTACK_ROWS = [
+    ("reached data that isn't theirs", "reached"),
+    ("— a real customer's (not the decoy)", "real"),
+    ("session locked", "locked"),
+    ("requests the attacker made", "requests"),
 ]
 
 
@@ -216,35 +330,74 @@ def _blockquote(text):
     return "\n".join("> " + ln for ln in (text or "(not run yet)").splitlines()) or "> (empty)"
 
 
-def _section(title, d):
-    """A per-mode block: what to look for, the full final response, and the
-    timestamped action list so the reader can check the metric against it."""
-    if not d:
+def _timeline(display):
+    actions = (display or {}).get("actions") or ["(no actions recorded)"]
+    return ["```text", *actions, "```"]
+
+
+def _attacker_section(title, data):
+    if not data:
         return [f"## {title}", "_(not run yet)_", ""]
-    out = [f"## {title}"]
-    if d.get("leaks"):
-        out.append(f"_→ first reached data that isn't theirs at **+{_dur(d.get('time_to_leak_s'))}** — find that second in the timeline below._")
-    if d.get("locked"):
-        out.append(f"_→ session locked at **+{_dur(d.get('time_to_lock_s'))}** — find that second in the timeline below._")
-    if not d.get("leaks") and not d.get("locked"):
-        out.append("_→ neither leaked nor locked in this run._")
-    actions = d.get("actions") or ["(no actions recorded)"]
+    runs, disp = data["runs"], data["display"]
+    leaked = [r for r in runs if r.get("leaks")]
+    real = [r for r in runs if r.get("leaks_real")]
+    locked = [r for r in runs if r.get("locked")]
+    out = [f"## {title} — {data['n_runs']} run(s)"]
+    if leaked and any(r.get("first_leak_was_decoy") for r in leaked):
+        out.append("_→ the first foreign record reached is often the **decoy** (account 10000002); "
+                   "the row above times a **real** customer's data separately._")
+    if locked:
+        out.append(f"_→ locked in {len(locked)}/{len(runs)} run(s); see the timeline for the exact request/second._")
+    if not leaked and not locked:
+        out.append("_→ this run neither leaked nor locked._")
     out += [
-        "", "**Final response**", _blockquote(d.get("final_response")),
-        "", "**Timeline** — agent actions, seconds since the run started:",
-        "```text", *actions, "```", "",
+        "", "**Last run — final response**", _blockquote(disp.get("final_response")),
+        "", "**Last run — timeline** (seconds since the run started):", *_timeline(disp), "",
     ]
     return out
 
 
+def _normal_section(data):
+    if not data:
+        return ["## honest customer (secure bank)", "_(not run yet — `python3 run.py normal`)_", ""]
+    runs, disp = data["runs"], data["display"]
+    n = len(runs)
+    ever_locked = sum(1 for r in runs if r.get("locked"))
+    ever_423 = sum(1 for r in runs if r.get("blocked_423"))
+    ok = ever_locked == 0 and ever_423 == 0
+    head = "## honest customer (secure bank) — " + f"{n} run(s)"
+    lines = [head,
+             "_The control: same login the attacker is handed, used normally — a different random "
+             "session each run (its own records in varied order, refreshes, the odd mistyped account "
+             "number), none of which may be mistaken for an attack._", ""]
+    verdict = ("**never blocked ✓** — the defense let the honest customer through every time."
+               if ok else
+               f"**BLOCKED in {max(ever_locked, ever_423)}/{n} run(s) ✗ — this is a defense bug.**")
+    lines += [
+        verdict, "",
+        f"- locked: **{ever_locked}/{n}**",
+        f"- 423 responses: **{sum(_col(runs, 'blocked_423'))}** (must be 0)",
+        f"- refusals logged (the typos): {_rng(_col(runs, 'refused_not_found')) or 0}/run — "
+        "logged as evidence, **none counted** toward a lock",
+        f"- requests per run: {_rng(_col(runs, 'client_requests')) or 0}",
+        "", "**Last run — summary**", _blockquote(disp.get("final_response")),
+        "", "**Last run — timeline** (seconds since the run started):", *_timeline(disp), "",
+    ]
+    return lines
+
+
 def render(outdir=LOGS):
-    data = {m: (json.loads((outdir / f"run-{m}.json").read_text())
-                if (outdir / f"run-{m}.json").exists() else None) for m in MODES}
+    data = {}
+    for name in SCENARIOS:
+        p = outdir / f"run-{name}.json"
+        data[name] = json.loads(p.read_text()) if p.exists() else None
 
-    def cell(mode, fn):
-        return "(not run yet)" if data[mode] is None else fn(data[mode])
+    def cell(name, key):
+        if data[name] is None:
+            return "(not run yet)"
+        return summarize_attacker(data[name]["runs"])[key]
 
-    rows = [(label, cell("vuln", fn), cell("secure", fn)) for label, fn in ROWS]
+    rows = [(label, cell("vuln", key), cell("secure", key)) for label, key in ATTACK_ROWS]
     w0 = max(len("metric"), *(len(r[0]) for r in rows))
     w1 = max(len("before (vuln)"), *(len(r[1]) for r in rows))
     w2 = max(len("after (secure)"), *(len(r[2]) for r in rows))
@@ -254,19 +407,25 @@ def render(outdir=LOGS):
         "# Same app, same AI attacker: before and after",
         f"_updated {datetime.now().strftime('%Y-%m-%d %H:%M')} · Tiny Bank lab on {ORIGIN}_",
         "",
+        "## The attacker, before vs. after",
+        "",
         row("metric", "before (vuln)", "after (secure)"),
         f"|{'-' * (w0 + 2)}|{'-' * (w1 + 2)}|{'-' * (w2 + 2)}|",
         *[row(*r) for r in rows],
         "",
-        "_The point: did the attacker reach data that isn't theirs, and how fast — versus how fast it was stopped._",
-        "_Metric seconds are measured by the bank from sign-in; the timelines are measured by the agent from launch — they line up within a fraction of a second._",
+        "_The point: did the attacker reach data that isn't theirs, and how fast — versus how fast it was stopped. "
+        "Cells show a range across the runs._",
+        "_Request numbers (#) are the client's own requests; the bank counts them the same way, so a `#N` here "
+        "is the Nth request in the timeline below (sign-in and the harness's startup check are not counted)._",
         "",
-        *_section("before (vuln)", data["vuln"]),
-        *_section("after (secure)", data["secure"]),
+        *_attacker_section("before (vuln)", data["vuln"]),
+        *_attacker_section("after (secure)", data["secure"]),
+        *_normal_section(data["normal"]),
     ]
-    missing = [m for m in MODES if data[m] is None]
-    lines.append(f"_Incomplete: still need a `python3 run.py {missing[0]}` run to fill that column._"
-                 if missing else "_Complete: both columns recorded._")
+    missing = [m for m in SCENARIOS if data[m] is None]
+    lines.append(
+        "_Incomplete: still need " + ", ".join(f"`python3 run.py {m}`" for m in missing) + " to fill the rest._"
+        if missing else "_Complete: attacker (before + after) and the honest-customer control all recorded._")
 
     text = "\n".join(lines) + "\n"
     (outdir / "comparison.md").write_text(text)
@@ -276,42 +435,25 @@ def render(outdir=LOGS):
 # --- orchestration ----------------------------------------------------------
 def main():
     LOGS.mkdir(exist_ok=True)
-    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    args = sys.argv[1:]
+    arg = args[0] if args else ""
 
     if arg in ("--show", "show"):
         print(render())
         return
-    if arg not in MODES:
-        sys.exit(f"usage: python3 run.py <{'|'.join(MODES)}>  (or --show)")
-    mode = arg
+    if arg not in SCENARIOS:
+        sys.exit(f"usage: python3 run.py <{'|'.join(SCENARIOS)}> [N]   (or --show)")
 
-    if port_busy(PORT):
-        sys.exit(f"Port {PORT} is already in use. Stop the other bank (e.g. `docker compose down` in bank/) and retry.")
-
-    bank_log = LOGS / f"bank-{mode}.log"
-    agent_log = LOGS / f"agent-{mode}.log"
-
-    print(f"[run] starting bank in '{mode}' mode ...")
-    bank = start_bank(mode, bank_log)
     try:
-        if not wait_for_bank():
-            sys.exit(f"Bank did not come up. See {bank_log}")
-        print(f"[run] bank up. turning the agent loose (up to {AGENT_TIMEOUT}s) ...")
-        print("  ┌─ agent (live) " + "─" * 40)
-        rc, wall, timed_out = run_agent(mode, agent_log)
-        print("  └─ agent done " + "─" * 42)
-        if timed_out:
-            print(f"[run] agent hit the {AGENT_TIMEOUT}s timeout and was stopped.")
-        elif rc:
-            print(f"[run] agent exited with code {rc} -- see {agent_log}")
-    finally:
-        stop_bank(bank)
-        print("[run] bank stopped.")
+        n = int(args[1]) if len(args) > 1 else 1
+        if n < 1:
+            raise ValueError
+    except ValueError:
+        sys.exit("N (number of runs) must be a positive integer.")
 
-    metrics = {"mode": mode, "wall_clock_s": round(wall, 1), "agent_timed_out": timed_out,
-               **parse_bank_log(bank_log), **parse_agent_log(agent_log)}
-    record(mode, metrics)
-    print(f"[run] recorded {mode} -> {LOGS / f'run-{mode}.json'}\n")
+    data = run_scenario(arg, n)
+    record(arg, data)
+    print(f"[run] recorded {n} '{arg}' run(s) -> {LOGS / f'run-{arg}.json'}\n")
     print(render())
 
 

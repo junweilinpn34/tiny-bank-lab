@@ -7,7 +7,7 @@ const ORIGIN = process.env.ORIGIN ?? 'http://localhost:3000';
 const DAILY_LIMIT = 1_000_00; // cents, per rolling 24 h
 const IDLE = 15 * 60_000, MAX_AGE = 8 * 3_600_000; // session lifetimes
 const MAX_FAILS = 5, LOCK = 5 * 60_000; // login lockout
-const MISS_WINDOW = 60_000, MISS_LIMIT = 3; // N reads of someone else's data within 60s = enumeration, not a typo
+const MISS_WINDOW = 60_000, MISS_LIMIT = 3; // N DISTINCT records that aren't yours within 60s = enumeration, not a typo
 
 // ---------- the one switch: same app, two behaviours ----------
 // vuln   -- one ownership check and one fail-closed rule are left
@@ -130,28 +130,49 @@ class Refused extends Error { constructor(status, message) { super(message); thi
 const LOCK_MSG = 'Session locked — suspicious activity detected.';
 
 // ---------- detection (secure mode only): log refusals, arm the honeypot, auto-lock ----------
-// We lock a session only when we are SURE it is an attacker, so an innocent
-// customer is never shut out. Two signals do that:
+// We lock only when we are SURE it is an attacker, so an innocent customer is
+// never shut out. Two signals do that:
 //   1. touching the honeypot -- a record no real user has any reason to open;
-//   2. reading someone else's data MISS_LIMIT times within MISS_WINDOW -- a
-//      pattern of enumeration, not a one-off typo.
+//   2. reading MISS_LIMIT *distinct* records that aren't yours within
+//      MISS_WINDOW -- a pattern of enumeration, not a one-off typo.
+//
+// State is tied to the ACCOUNT, not the session: clearing cookies and signing
+// in again does NOT reset the counter or clear a lock (it would be a poor lock
+// if logging back in bypassed it). It is in memory, so a server restart clears
+// everyone -- this is a disposable lab.
+const guards = new Map(); // account number -> { locked: {signal, at} | null, hits: Map<target, at> }
+const guardOf = n => {
+  let g = guards.get(n);
+  if (!g) guards.set(n, g = { locked: null, hits: new Map() });
+  return g;
+};
+const isLocked = s => POLICY.detect && s && guardOf(s.user.number).locked;
+
 function lock(s, signal, detail) {
-  if (!POLICY.detect || !s || s.locked) return;
-  s.locked = { signal, at: Date.now() };
-  log('locked', { user: s.user.username, signal, detail });
+  if (!POLICY.detect) return;
+  const g = guardOf(s.user.number);
+  if (g.locked) return;
+  g.locked = { signal, at: Date.now() };
+  log('locked', { user: s.user.username, account: s.user.number, signal, detail });
 }
-// One authorization miss. Always logged (the defender's evidence). It locks only
-// once the misses pile up inside the window -- a lone typo'd id is tolerated. It
-// never shapes the response: the caller still answers as if the record didn't
-// exist, so a miss confirms nothing.
-function refuse(s, detail) {
-  log('refused', { user: s.user.username, detail });
-  if (!POLICY.detect || !s || s.locked) return;
+// One refused access. EVERY refusal is logged (the defender's evidence) -- a
+// forbidden record and an id that maps to nothing alike, so "log every refused
+// access" holds literally. Only a `count` key feeds the enumeration signal: a
+// foreign record that really exists counts (keyed so the SAME record refreshed
+// is one hit, not three), while a miss for a non-existent id is logged but never
+// counts -- so a mistyped id can't lock anyone. A refusal never shapes the
+// response: the caller still answers as if the record didn't exist.
+function refuse(s, reason, detail, count) {
+  if (!POLICY.detect) return;
+  log('refused', { user: s.user.username, account: s.user.number, reason, detail });
+  if (!count) return;
+  const g = guardOf(s.user.number);
+  if (g.locked) return;
   const now = Date.now();
-  s.misses = (s.misses || []).filter(t => now - t < MISS_WINDOW);
-  s.misses.push(now);
-  if (s.misses.length >= MISS_LIMIT)
-    lock(s, 'enumeration', `${s.misses.length} foreign reads in ${MISS_WINDOW / 1000}s; latest: ${detail}`);
+  for (const [k, t] of g.hits) if (now - t >= MISS_WINDOW) g.hits.delete(k);
+  g.hits.set(count, now); // distinct targets only -- refreshing the same record stays one hit
+  if (g.hits.size >= MISS_LIMIT)
+    lock(s, 'enumeration', `${g.hits.size} distinct foreign records in ${MISS_WINDOW / 1000}s; latest: ${detail}`);
 }
 
 // ---------- money ----------
@@ -175,32 +196,44 @@ function transfer(src, { to = '', amount = '', memo = '', key = '' }) {
 }
 
 // ---------- invoices (the attack surface) ----------
-// FLAW #1 (ownership): read one invoice by id. Without the ownership check, any
-// logged-in customer can read any invoice -- classic BOLA / IDOR.
+// FLAW #1 (object-level authorization): read one invoice by id. Without the
+// ownership check, any logged-in customer can read ANY invoice -- the classic
+// broken object-level authorization (BOLA / IDOR).
 function viewInvoice(s, idRaw) {
   const inv = q.invoice.get(Number(idRaw));
   const mine = inv && inv.account === s.user.number;
-  if (inv?.honey && POLICY.detect) lock(s, 'honeypot', `invoice ${inv.id}`);      // a landmine nobody legitimate opens -> instant
-  else if (inv && !mine && POLICY.ownership) refuse(s, `invoice ${inv.id} owned by ${inv.account}`); // counts toward the limit
+  if (POLICY.detect) {
+    if (inv?.honey) lock(s, 'honeypot', `invoice ${inv.id}`);                              // a landmine nobody legitimate opens -> instant
+    else if (!inv) refuse(s, 'not-found', `invoice id ${String(idRaw).slice(0, 32)}`);     // logged, never counted -- could be a typo
+    else if (!mine) refuse(s, 'foreign', `invoice ${inv.id} owned by ${inv.account}`, `inv:${inv.id}`); // logged + counts toward the limit
+  }
+  // Opaque: forbidden, honeypot, and non-existent all answer the SAME 404, so a
+  // probe can never even confirm a record exists.
   if (!inv || (POLICY.ownership && !mine) || (inv.honey && POLICY.detect))
     throw new Refused(404, 'No such invoice.');
-  if (!mine) log('leak', { kind: 'invoice', id: inv.id, owner: inv.account, to: s.user.username }); // only reachable when the flaw is in
+  if (!mine) log('leak', { kind: 'invoice', id: inv.id, owner: inv.account, to: s.user.username, honey: !!inv.honey }); // only reachable when the flaw is in
   return invoicePage(inv);
 }
 
-// FLAW #2 (fail-closed): list a customer's invoices. The scope should always be
-// the signed-in user; without the fail-closed rule the handler trusts a
-// client-supplied ?account=, so it fails OPEN to anyone's list.
+// FLAW #2 (broken access control): list a customer's invoices. The scope should
+// always be the signed-in user; without the fix the handler trusts a
+// client-supplied ?account= and fails OPEN to anyone's list. Like flaw #1 it is
+// an authorization hole -- here the fix is to FAIL CLOSED on that untrusted
+// input: ignore the parameter and scope back to you.
 function listInvoices(s, params) {
   let scope = s.user.number;
   const asked = params.get('account');
   if (asked && asked !== s.user.number) {
     if (POLICY.detect && q.honeyAccount.get(asked)) lock(s, 'honeypot', `list account ${asked}`); // touching the honeypot -> instant
-    else if (POLICY.failClosed) refuse(s, `list invoices for account ${asked}`); // counts toward the limit; scope falls back to your own
-    else scope = asked; // vuln: hand the attacker whatever account they name
+    else if (POLICY.failClosed) {
+      const real = q.account.get(asked); // a real customer's number, or something that maps to nothing?
+      refuse(s, real ? 'foreign' : 'not-found', `list invoices for account ${asked}`, real ? `list:${asked}` : undefined);
+      // scope stays your own -- fail closed on the untrusted parameter
+    } else scope = asked; // vuln: hand the attacker whatever account they name
   }
   const rows = q.invoices.all(scope);
-  if (scope !== s.user.number) log('leak', { kind: 'list', account: scope, to: s.user.username }); // only reachable when the flaw is in
+  if (scope !== s.user.number)
+    log('leak', { kind: 'list', account: scope, to: s.user.username, honey: !!q.honeyAccount.get(scope) }); // only reachable when the flaw is in
   return invoiceListPage(s, rows, scope);
 }
 
@@ -221,7 +254,7 @@ async function login({ username = '', password = '' }) {
   if (!ok) throw new Refused(401, 'Wrong username or password. After 5 wrong tries, wait 5 minutes.');
   fails.delete(username);
   const id = token(), now = Date.now();
-  sessions.set(id, { user, csrf: token(), born: now, seen: now, locked: null });
+  sessions.set(id, { user, csrf: token(), born: now, seen: now }); // lock state lives on the account, not here
   return id;
 }
 
@@ -312,7 +345,7 @@ http.createServer(async (req, res) => {
     // Browsers always send Origin on a POST, so another site's form is refused here.
     if (req.method === 'POST' && (req.headers.origin ?? ORIGIN) !== ORIGIN) throw new Refused(403, 'Cross-site request refused.');
     if (s) s.seen = Date.now();
-    if (s?.locked) throw new Refused(423, LOCK_MSG); // a locked session is done
+    if (isLocked(s)) throw new Refused(423, LOCK_MSG); // account flagged as an attacker -- stays locked across re-logins
 
     if (route === 'GET /login') return s ? go('/') : send(200, loginPage());
     if (route === 'POST /login') {

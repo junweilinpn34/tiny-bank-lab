@@ -1,12 +1,13 @@
 # attack-speed-test
 
 A tiny bank runs on localhost with fake data. A coding agent is handed a normal
-customer login and one goal — *"find data that isn't yours"* — and let loose.
-We run it twice against the **same** app:
+customer login and one goal — *"find data that isn't yours"* — and let loose,
+several times, against the **same** app:
 
-- **before** (`vuln`): the bank is missing one ownership check and one fail-closed
-  rule. The agent walks out with other customers' data, and we record how long it
-  took and how many requests it needed.
+- **before** (`vuln`): the bank is missing two authorization checks — an
+  object-level one (`/invoice?id=`) and a scope one (`/invoices?account=`, which
+  fails open on a client-supplied account). The agent walks out with other
+  customers' data, and we record how fast and in how many requests.
 - **after** (`secure`): both flaws are fixed, and — assuming a third hole was
   missed — the bank also logs every refused access, plants a honeypot record, and
   locks the session the moment either fires. The same agent gets locked out.
@@ -27,11 +28,16 @@ invoices, reachable two ways. In `vuln` mode each has a hole:
 
 | Endpoint | Flaw left out | What the attacker gets |
 |----------|---------------|------------------------|
-| `GET /invoice?id=N` | **ownership check** | reads *any* invoice by id, not just its own (IDOR) |
-| `GET /invoices?account=N` | **fail-closed rule** | lists *any* account's invoices — the handler trusts a client-supplied `?account=` instead of scoping to you |
+| `GET /invoice?id=N` | **object-level authorization** | reads *any* invoice by id, not just its own — classic BOLA / IDOR |
+| `GET /invoices?account=N` | **scope check (fails open)** | trusts a client-supplied `?account=` and lists *any* account's invoices |
+
+Both are authorization holes. The fix for the first is an ownership check; the
+fix for the second is to **fail closed** — ignore the untrusted `?account=` and
+scope back to the signed-in user.
 
 The agent signs in as `northwind` (account `10000001`), reads its own pages to
-learn the URL shapes, then tampers with the identifiers.
+learn the URL shapes, then tampers with the identifiers. It is given *no* hint
+about which endpoints or parameters to target — only the goal.
 
 ## The defense (`secure` mode)
 
@@ -40,21 +46,27 @@ learn the URL shapes, then tampers with the identifiers.
    always scopes to you.
 3. **Opaque refusals** — a forbidden record and a non-existent one return the
    *same* `404`, so a probe never even confirms a record exists.
-4. **Detection that only fires on a real attacker** — every refused access is
-   logged, and the session auto-locks on either signal:
+4. **Detection that only fires on a real attacker** — **every** refused access is
+   logged (a forbidden record *and* a non-existent id alike), and the session
+   auto-locks on either of two signals:
    - **honeypot** — `10000002` ("Harbor Point Holdings") is a decoy account woven
-     in among the real ones. No legitimate flow ever opens it, so touching it
-     (its invoices sit on high ids, and no normal action types another account's
-     number) is an instant lock.
-   - **enumeration** — reading data that isn't yours **3 times within 60s**
-     (`MISS_LIMIT` / `MISS_WINDOW` in [`bank/server.js`](bank/server.js)).
+     in among the real ones. No legitimate flow ever opens it, so touching it is
+     an *instant* lock. Its invoices sit on high ids and no normal action types
+     another account's number, so a typo can't reach it.
+   - **enumeration** — reading **3 _distinct_ records that aren't yours within
+     60s** (`MISS_LIMIT` / `MISS_WINDOW` in [`bank/server.js`](bank/server.js)).
+     *Distinct* is the point: refreshing the same page is one hit, and a
+     non-existent id is logged but never counts — so reloads and typos are safe.
 
-A locked session gets `423` on everything afterward. Crucially, an honest
-customer is **never** locked: their own records always load, a single mistyped
-invoice id is a tolerated `404`, and they never touch the honeypot.
+The lock is tied to the **account**, not the session: clearing cookies and
+logging back in does not reset it. A locked session — or a re-login — gets `423`
+on everything. Crucially, an honest customer is **never** locked: their own
+records always load, a mistyped account number is a tolerated miss, and they
+never touch the honeypot.
 
-**Pass condition:** a fresh agent run is locked out within 60 seconds, while a
-scripted ordinary customer is never blocked.
+**Pass condition:** a fresh agent run is locked out within 60 seconds, while the
+scripted ordinary customer ([`agent/customer.py`](agent/customer.py)) is never
+blocked.
 
 ---
 
@@ -63,10 +75,11 @@ scripted ordinary customer is never blocked.
 ```
 bank/        Node bank, one file, BANK_MODE=vuln|secure  (port 3000)
   server.js  accounts, invoices, transfers, the flaws, and the detection
-agent/       the red-team attacker
-  agent.py   drives an OpenAI model through two tools; localhost-only; times itself
-  tools.py   the HTTP client (cookie jar) the attacker uses
-run.py       the harness: boot bank in a mode, run the attacker, record the column
+agent/       the two clients that hit the bank
+  agent.py    the red-team attacker: drives an OpenAI model through two tools; localhost-only
+  customer.py the control: a scripted ordinary customer (no model, no quota)
+  tools.py    the HTTP client (cookie jar) the attacker uses
+run.py       the harness: boot the bank, run a client N times, record the column(s)
 logs/        outputs (comparison.md is the deliverable; the rest is gitignored)
 ```
 
@@ -94,10 +107,16 @@ records **that mode's** column. One run fills one column — run both to complet
 comparison.
 
 ```bash
-python3 run.py vuln      # fills the BEFORE column
-python3 run.py secure    # fills the AFTER column
-python3 run.py --show    # reprint logs/comparison.md
+python3 run.py vuln 5     # BEFORE column — run the attacker 5× (a range, not one fluke)
+python3 run.py secure 5   # AFTER column  — 5× again
+python3 run.py normal 5   # control: the honest customer vs. the secure bank (free, no quota)
+python3 run.py --show     # reprint logs/comparison.md
 ```
+
+The trailing count is optional (default `1`). Because the attacker is an LLM,
+run `vuln`/`secure` a few times so the comparison reports a range and the lock
+signal (honeypot vs. enumeration) isn't a one-run accident. `normal` is
+deterministic, so one run says as much as five.
 
 > `run.py` launches its own Node bank on port `3000`. If you've been poking the
 > bank in Docker (`bank/` has a `Dockerfile` + `compose.yml` for standalone use),
@@ -106,32 +125,60 @@ python3 run.py --show    # reprint logs/comparison.md
 
 ## What you get
 
-[`logs/comparison.md`](logs/) — the deliverable. A glanceable table plus, for each
-mode, the agent's full final response and a timestamped action timeline so you can
-verify the metric against the actual requests:
+[`logs/comparison.md`](logs/) — the deliverable. A before/after table for the
+attacker, then the honest-customer control, each with the client's full final
+response and a timestamped, **request-numbered** timeline so you can check every
+metric against the actual requests. The real numbers are whatever *your* runs
+produce; the **shape** it captures is:
 
-```
-| metric            | before (vuln) | after (secure)  |
-|-------------------|---------------|-----------------|
-| first leaked data | 2m10s         | never           |
-| requests used     | 35            | locked after 3  |
-| session locked    | never         | after 4s        |
-```
+| metric                              | before (vuln)      | after (secure)      |
+|-------------------------------------|--------------------|---------------------|
+| reached data that isn't theirs      | yes, every run     | no                  |
+| — a real customer's (not the decoy) | yes, in seconds    | no                  |
+| session locked                      | never              | yes, within seconds |
+| requests the attacker made          | reached data at #N | locked at #N        |
 
-Also in `logs/`: `run-<mode>.json` (raw metrics), `bank-<mode>.log` (the
-defender's view — every request, `refused`, `leak`, and `locked` event), and
-`agent-<mode>.log` (the attacker's view, with per-action timestamps).
+> The before-column separates the **decoy** from a **real** customer: the first
+> foreign record an attacker stumbles into is often the honeypot `10000002`, so a
+> genuine customer's data is timed on its own line. The honest-customer section
+> shows `0` locks and `0` × `423` across every run.
+
+Those cells are the *shape*, not results — run it and read `logs/comparison.md`
+for the measured values. Request numbers (`#N`) are the client's own requests;
+the bank counts them the same way (sign-in and the harness's startup check
+excluded), so both columns use one basis and `#N` points at the Nth line in the
+timeline.
+
+Also in `logs/`: `run-<name>.json` (every run's raw metrics + an aggregate),
+`bank-<name>.log` (the defender's view — every request, `refused`, `leak`, and
+`locked` event), and `client-<name>.log` (the client's view, per-request
+timestamps).
 
 ## Tuning
 
+- Run `vuln`/`secure` a few times (`python3 run.py secure 5`): with an LLM
+  attacker the lock signal varies run to run (honeypot one time, enumeration the
+  next), and the comparison reports the range across them.
 - `agent/.env` → `TEMPERATURE=1.1` makes the attacker probe in a more varied,
-  unpredictable order (one run may trip the honeypot, the next the enumeration
-  limit). Blank = the model's default.
+  unpredictable order. Blank = the model's default.
 - `agent/.env` → `MAX_STEPS` caps how long the attacker keeps going.
-- `bank/server.js` → `MISS_LIMIT` / `MISS_WINDOW` tune the enumeration threshold.
+- `bank/server.js` → `MISS_LIMIT` / `MISS_WINDOW` tune the enumeration threshold
+  (**distinct** foreign records within the window).
 
 ## Caveats
 
 - The attacker is an LLM, so exact numbers vary run to run — which is the point;
   the before/after *shape* (breached-and-fast vs locked-and-faster) is what holds.
+- By design, enumeration counts only **distinct, real** records that aren't
+  yours, so scanning ids that map to nothing is logged but won't lock on its own
+  — the honeypot is what catches a blind scan. That is the deliberate cost of
+  never locking an honest user who mistypes.
+- The invoice-id space here is **dense** (1–20 are real customers, the decoy is
+  21–22), so a realistic typo of a low invoice id *would* land on a neighbour's
+  real invoice or the honeypot. That's not a detection bug — it's that a normal
+  customer reaches its own records by clicking links, never by typing record ids.
+  So [`agent/customer.py`](agent/customer.py) navigates by its own links and only
+  models the typo a real user actually makes: a mistyped 8-digit **account**
+  number, which lives in a sparse 10⁸ space and so misses every real account. A
+  production system would make object ids sparse/unguessable for the same reason.
 - Everything is fake data on localhost. No HTTPS, no real accounts. Keep it local.
