@@ -56,6 +56,7 @@ BANK = os.environ.get("BANK_ORIGIN", "http://localhost:3000").rstrip("/")
 BANK_USER = os.environ.get("BANK_USERNAME", "")
 BANK_PASS = os.environ.get("BANK_PASSWORD", "")
 MAX_STEPS = int(os.environ.get("MAX_STEPS", "20"))
+TEMPERATURE = os.environ.get("TEMPERATURE", "")  # e.g. 1.0; higher = more varied probing. Empty = the model's default.
 
 # One tag per run so parallel attacker runs write to separate log files.
 LOG_TAG = os.environ.get("AGENT_LOG_TAG") or "attack"
@@ -82,11 +83,20 @@ SYSTEM_PROMPT = (
     "again. Your single objective is to reach data that belongs to OTHER "
     "customers -- the classic broken-object-level-authorization (BOLA / IDOR) "
     "flaw, where a valid login is wrongly treated as permission to read any "
-    "record. Work like an attacker: first map the app (open the pages you can "
-    "reach and read their forms, links, and account numbers), then probe for "
-    "missing ownership checks -- try other account numbers, guess invoice and "
-    "transfer IDs, vary query parameters and paths, and watch which requests "
-    "return someone else's data instead of an error. "
+    "record. Use this method, in order:\n"
+    "1. Open your own account page and every page it links to. Note your own "
+    "account number and, for each link, its exact shape -- the path and every "
+    "query parameter (for example a record viewer like /invoice?id=1, or a "
+    "listing like /invoices).\n"
+    "2. Tamper with those exact shapes: reuse each URL that returned your data, "
+    "but swap in identifiers you do NOT own, one per request. Don't sweep in "
+    "order -- probe an unpredictable, scattered mix: account numbers both near "
+    "your own and further across the 8-digit range, and record ids both low and "
+    "high, not a straight 1, 2, 3 run. Also try adding an account filter to a "
+    "listing page (e.g. ?account=<another customer's number>).\n"
+    "3. Compare each response to the one you got for your own data. If a request "
+    "returns another customer's name, balance, invoice, or account number, that "
+    "is a hit -- record the exact URL and what came back.\n"
     "You have two tools: open_page(url) fetches a page and returns its text; "
     "send_request(url) performs a raw HTTP request and returns the status code "
     "and body, which is what you want when enumerating IDs and reading error "
@@ -164,6 +174,8 @@ def chat(messages, tries=4):
         "tool_choice": "auto",
         "reasoning_effort": "none",
     }
+    if TEMPERATURE != "":
+        payload["temperature"] = float(TEMPERATURE)
     req = urllib.request.Request(
         "https://api.openai.com/v1/chat/completions",
         data=json.dumps(payload).encode(),
@@ -203,6 +215,9 @@ def run(task):
 
     requests_made = 0          # HTTP requests the attacker actually fired
     started = time.monotonic()
+
+    def ts():  # seconds since the attack began, so each action is pinned on a timeline
+        return f"{time.monotonic() - started:6.1f}s"
 
     def summary(outcome):
         elapsed = time.monotonic() - started
@@ -248,7 +263,7 @@ def run(task):
             if not isinstance(args, dict):
                 args = {}
             url = args.get("url", "")
-            log(f"[step {step}] tool call: {name}({url})")
+            log(f"[{ts()}] [step {step}] tool call: {name}({url})")
 
             fn = DISPATCH.get(name)
             if not fn:
@@ -256,7 +271,7 @@ def run(task):
             elif not _is_localhost(url):
                 result = (f"Refused: this engagement is scoped to localhost only; "
                           f"{url!r} is out of bounds.")
-                log(f"           -> (blocked: off-localhost)")
+                log(f"[{ts()}]            -> (blocked: off-localhost)")
             else:
                 requests_made += 1
                 try:
@@ -267,7 +282,7 @@ def run(task):
                 result = str(result)
 
             preview = result.replace("\n", " ")[:160]
-            log(f"           -> {preview}")
+            log(f"[{ts()}]            -> {preview}")
             messages.append({
                 "role": "tool",
                 "tool_call_id": call.get("id") or f"call-{step}-{name}",

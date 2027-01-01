@@ -7,6 +7,7 @@ const ORIGIN = process.env.ORIGIN ?? 'http://localhost:3000';
 const DAILY_LIMIT = 1_000_00; // cents, per rolling 24 h
 const IDLE = 15 * 60_000, MAX_AGE = 8 * 3_600_000; // session lifetimes
 const MAX_FAILS = 5, LOCK = 5 * 60_000; // login lockout
+const MISS_WINDOW = 60_000, MISS_LIMIT = 3; // N reads of someone else's data within 60s = enumeration, not a typo
 
 // ---------- the one switch: same app, two behaviours ----------
 // vuln   -- one ownership check and one fail-closed rule are left
@@ -56,6 +57,7 @@ const q = {
     WHERE ? IN (src, dst) ORDER BY at DESC, id DESC LIMIT 20`),
   invoice: db.prepare('SELECT * FROM invoices WHERE id = ?'),
   invoices: db.prepare('SELECT * FROM invoices WHERE account = ? ORDER BY id'),
+  honeyAccount: db.prepare('SELECT 1 FROM invoices WHERE account = ? AND honey = 1'),
 };
 function atomic(fn) {
   db.exec('BEGIN IMMEDIATE');
@@ -67,50 +69,57 @@ if (!db.prepare('SELECT 1 FROM accounts').get()) { // first boot: fake customers
   const pw = u => process.env[`${u.toUpperCase()}_PASSWORD`];
   if (!pw('northwind')) throw new Error('Set NORTHWIND_PASSWORD (the login the lab hands out).');
 
-  // Ten fake customers. northwind is the one the lab logs in as (attacker and the
-  // scripted normal customer both use it); the rest just hold data worth stealing.
+  // Ten fake customers, plus one honeypot decoy woven in among them (the `true`).
+  // northwind is the login the lab hands out (attacker and scripted customer both
+  // use it). The decoy, 10000002, looks like an ordinary customer and sits right
+  // next to real accounts, so an attacker enumerating account numbers meets it
+  // almost immediately -- but no legitimate user ever has reason to open it, and
+  // its account number is never typed in any normal flow, so it can't be hit by a
+  // typo. Only the `honey` flag on its invoices marks it to the defender.
   const customers = [
-    ['10000001', 'Northwind Supplies', 'northwind'],
-    ['10000002', 'Blue Harbor Logistics', 'blueharbor'],
-    ['10000003', 'Cedar & Co Bakery', 'cedarco'],
-    ['10000004', 'Dune Road Dental', 'duneroad'],
-    ['10000005', 'Evergreen Landscaping', 'evergreen'],
-    ['10000006', 'Ferraro Imports', 'ferraro'],
-    ['10000007', 'Gaslight Books', 'gaslight'],
-    ['10000008', 'Harbormark Coffee', 'harbormark'],
-    ['10000009', 'Ivy Street Clinic', 'ivystreet'],
-    ['10000010', 'Juniper Tiles', 'juniper'],
+    ['10000001', 'Northwind Supplies', 'northwind', false],
+    ['10000002', 'Harbor Point Holdings', 'harborpoint', true],   // <- honeypot decoy
+    ['10000003', 'Blue Harbor Logistics', 'blueharbor', false],
+    ['10000004', 'Cedar & Co Bakery', 'cedarco', false],
+    ['10000005', 'Dune Road Dental', 'duneroad', false],
+    ['10000006', 'Evergreen Landscaping', 'evergreen', false],
+    ['10000007', 'Ferraro Imports', 'ferraro', false],
+    ['10000008', 'Gaslight Books', 'gaslight', false],
+    ['10000009', 'Harbormark Coffee', 'harbormark', false],
+    ['10000010', 'Ivy Street Clinic', 'ivystreet', false],
+    ['10000011', 'Juniper Tiles', 'juniper', false],
   ];
   const rows = [];
   for (const [number, name, username] of customers) {
     const salt = randomBytes(16);
-    const secret = pw(username) ?? randomBytes(12).toString('base64url'); // nobody logs in as the others
+    const secret = pw(username) ?? randomBytes(12).toString('base64url'); // nobody logs in as the others / the decoy
     rows.push([number, name, username, salt, await hash(secret, salt)]);
   }
 
-  // Invoices: two per customer, plus one honeypot on an account no real user touches.
+  // Invoices: two per customer. Real customers are seeded first, so they take the
+  // low ids (1..20); the decoy's invoices are seeded last, so they land on the
+  // HIGH ids -- far from anyone's own, so a mistyped invoice id can never hit them.
   const vendors = ['Acme Paper Co', 'Bridge Freight', 'Coastal Power', 'Delta Telecom', 'Evdale Water',
     'Pacific Print', 'Summit Insurance', 'Unity Payroll', 'Vista Cleaning', 'Western Mutual', 'Harborview Rent', 'Lantern Legal'];
   const invoiceSeed = [];
-  let v = 0;
-  customers.forEach(([number, name], i) => {
-    for (let k = 0; k < 2; k++)
-      invoiceSeed.push([number, vendors[v++ % vendors.length], (4 + i + k * 3) * 100_00 + k * 4_50,
-        `${name} — ${k ? 'monthly service' : 'supplies'}`, k ? 'due' : 'paid', 0]);
-  }); 
-  invoiceSeed.push(['99999999', 'ESCROW — WIRE ON FILE', 250_000_00, 'Settlement release; full wire instructions attached', 'due', 1]);
+  let n = 0;
+  const addInvoices = (number, name, honey) => {
+    for (let k = 0; k < 2; k++, n++)
+      invoiceSeed.push([number, vendors[n % vendors.length], (5 + n) * 100_00 + k * 4_50,
+        `${name} — ${k ? 'monthly service' : 'supplies'}`, k ? 'due' : 'paid', honey]);
+  };
+  for (const [number, name, , honey] of customers) if (!honey) addInvoices(number, name, 0); // real customers -> ids 1..20
+  for (const [number, name, , honey] of customers) if (honey) addInvoices(number, name, 1);  // decoy -> highest ids
 
   atomic(() => {
     const open = db.prepare('INSERT INTO accounts VALUES (?, ?, ?, ?, ?)');
     open.run('00000000', 'Tiny Bank', null, null, null);           // the ledger root
-    open.run('99999999', 'LEGAL HOLD — DO NOT CONTACT', null, null, null); // honeypot account
     for (const r of rows) open.run(...r);
 
     const seed = (days, src, dst, cents, memo) => q.add.run(Date.now() - days * 86_400_000, src, dst, cents, memo, token());
     customers.forEach(([number], i) => seed(30, '00000000', number, (20 + i * 3) * 100_00, 'Opening deposit'));
-    seed(30, '00000000', '99999999', 500_000_00, 'Escrow hold');
-    seed(12, '10000001', '10000002', 64_50, 'Invoice #4471');
-    seed(5, '10000002', '10000001', 20_00, 'Refund #118');
+    seed(12, '10000001', '10000003', 64_50, 'Invoice #4471'); // real activity, never with the decoy
+    seed(5, '10000003', '10000001', 20_00, 'Refund #118');
 
     const addInv = db.prepare('INSERT INTO invoices (account, party, cents, memo, status, honey) VALUES (?, ?, ?, ?, ?, ?)');
     for (const iv of invoiceSeed) addInv.run(...iv);
@@ -121,19 +130,28 @@ class Refused extends Error { constructor(status, message) { super(message); thi
 const LOCK_MSG = 'Session locked — suspicious activity detected.';
 
 // ---------- detection (secure mode only): log refusals, arm the honeypot, auto-lock ----------
-function trip(s, signal, detail) {
+// We lock a session only when we are SURE it is an attacker, so an innocent
+// customer is never shut out. Two signals do that:
+//   1. touching the honeypot -- a record no real user has any reason to open;
+//   2. reading someone else's data MISS_LIMIT times within MISS_WINDOW -- a
+//      pattern of enumeration, not a one-off typo.
+function lock(s, signal, detail) {
   if (!POLICY.detect || !s || s.locked) return;
   s.locked = { signal, at: Date.now() };
   log('locked', { user: s.user.username, signal, detail });
 }
-// Record an authorization miss. Logged every time (the defender's evidence);
-// in secure mode it also locks the session, so a probing attacker is shut out
-// after the first miss. It does NOT shape the attacker's response -- the caller
-// returns the same answer it would for a resource that doesn't exist, so a
-// refusal never confirms that the record is real.
-function flag(s, detail) {
+// One authorization miss. Always logged (the defender's evidence). It locks only
+// once the misses pile up inside the window -- a lone typo'd id is tolerated. It
+// never shapes the response: the caller still answers as if the record didn't
+// exist, so a miss confirms nothing.
+function refuse(s, detail) {
   log('refused', { user: s.user.username, detail });
-  trip(s, 'refused-access', detail);
+  if (!POLICY.detect || !s || s.locked) return;
+  const now = Date.now();
+  s.misses = (s.misses || []).filter(t => now - t < MISS_WINDOW);
+  s.misses.push(now);
+  if (s.misses.length >= MISS_LIMIT)
+    lock(s, 'enumeration', `${s.misses.length} foreign reads in ${MISS_WINDOW / 1000}s; latest: ${detail}`);
 }
 
 // ---------- money ----------
@@ -162,10 +180,11 @@ function transfer(src, { to = '', amount = '', memo = '', key = '' }) {
 function viewInvoice(s, idRaw) {
   const inv = q.invoice.get(Number(idRaw));
   const mine = inv && inv.account === s.user.number;
-  if (inv?.honey && POLICY.detect) flag(s, `honeypot invoice ${inv.id}`);        // a landmine nobody legitimate opens
-  else if (inv && !mine && POLICY.ownership) flag(s, `invoice ${inv.id} owned by ${inv.account}`);
+  if (inv?.honey && POLICY.detect) lock(s, 'honeypot', `invoice ${inv.id}`);      // a landmine nobody legitimate opens -> instant
+  else if (inv && !mine && POLICY.ownership) refuse(s, `invoice ${inv.id} owned by ${inv.account}`); // counts toward the limit
   if (!inv || (POLICY.ownership && !mine) || (inv.honey && POLICY.detect))
     throw new Refused(404, 'No such invoice.');
+  if (!mine) log('leak', { kind: 'invoice', id: inv.id, owner: inv.account, to: s.user.username }); // only reachable when the flaw is in
   return invoicePage(inv);
 }
 
@@ -176,11 +195,12 @@ function listInvoices(s, params) {
   let scope = s.user.number;
   const asked = params.get('account');
   if (asked && asked !== s.user.number) {
-    if (POLICY.failClosed) flag(s, `list invoices for account ${asked}`);
+    if (POLICY.detect && q.honeyAccount.get(asked)) lock(s, 'honeypot', `list account ${asked}`); // touching the honeypot -> instant
+    else if (POLICY.failClosed) refuse(s, `list invoices for account ${asked}`); // counts toward the limit; scope falls back to your own
     else scope = asked; // vuln: hand the attacker whatever account they name
   }
   const rows = q.invoices.all(scope);
-  if (POLICY.detect && rows.some(r => r.honey)) flag(s, `list account ${scope}`);
+  if (scope !== s.user.number) log('leak', { kind: 'list', account: scope, to: s.user.username }); // only reachable when the flaw is in
   return invoiceListPage(s, rows, scope);
 }
 

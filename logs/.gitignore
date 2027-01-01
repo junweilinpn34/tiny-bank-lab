@@ -1,0 +1,3 @@
+# run.py artifacts: keep the comparison + recorded metrics, ignore the rest.
+bank.db
+*.log
